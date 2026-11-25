@@ -88,7 +88,7 @@ if (input.includes('Review the uncommitted change')) {
   // A legacy single ledger.jsonl is still read alongside the per-run files.
   await writeFile(join(evalsDir, 'ledger.jsonl'), `${JSON.stringify({ kind: 'seeded', role: 'qa-code', contender: 'legacy', passed: true })}\n`);
   assert.equal((await readRows(evalsDir, 'ledger')).length, 7);
-  assert.deepEqual(ledger.find((row) => row.contender === 'overreach').outside, ['src/extra.mjs']);
+  assert.deepEqual(ledger.find((row) => row.contender === 'overreach' && row.kind !== 'seeded').outside, ['src/extra.mjs']);
   assert.ok(!(await readdir(join(project, '.git', 'worktrees')).catch(() => [])).length, 'throwaway worktrees are removed');
 
   const rework = ok(project, 'eval', 'outcome', handoff, '--role', 'developer', '--result', 'rework', '--defects', '2', '--version', 'v2');
