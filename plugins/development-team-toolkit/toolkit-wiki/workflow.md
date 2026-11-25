@@ -102,6 +102,41 @@ Before approving priority, the supervisor independently locates and checks the n
 
 Roll out the capacity-aware Coordinator to every CLI and MCP client together after active work drains. The migration preserves reservations and fences old grant writes. Check the shared queue with the new plugin before module chats use the pools.
 
+### Borrow the third Odoo slot
+
+Request `resource:local-odoo-borrowed` by itself for a routine Tooling run. The
+supervisor verifies the runner can honor a checkpoint and that the exact clone
+belongs to the borrower. Run `coordinate authorize-odoo-borrow <id> <clone-ref>`
+with the supervisor credential on stdin. The normal claim returns
+`kind: borrowed`, the clone reference and the grant generation. Only that
+disposable clone is in scope.
+
+Check the grant before starting and at intervals short enough to stop and
+verify cleanup within 60 seconds. When any Critical request enters the queue,
+`check-held` and status expose `yield_by`. Stop new work immediately. Bring the
+owned process to its safe checkpoint, confirm it exited, prove rollback and
+fixture cleanup, and send the supervisor the evidence. The deadline still
+applies if Critical work is cancelled. New borrows wait while Critical work is
+queued or held.
+
+The supervisor independently verifies the evidence and runs
+`coordinate settle-odoo-borrow <id> <generation> <evidence-file>` with the
+supervisor credential on stdin. The JSON contains exactly `request`,
+`generation` (integer), `clone`, `stop`, `rollback` and `cleanup`. The last
+three values are references to private evidence. If pinned fixture policy sets
+a cleanup method for the loan, `cleanup` is the usual `{ method, ref }` record.
+When stop or cleanup cannot be verified, use `fail-odoo-borrow` with the exact
+generation and a reason. A missed deadline also quarantines the grant on the
+next Coordinator operation. Critical waits while the grant is quarantined.
+Only verified supervisor settlement frees it.
+
+A borrowed grant carries no staging priority. If the owner explicitly
+designates the Tooling work Critical, use a separate Critical request and its
+existing exact-candidate authorization. Before live adoption, prove the
+project launcher follows this protocol on its own disposable Odoo clone.
+Complete a normal migration rehearsal and pause legacy callers during
+activation. Store version 6 fences legacy scheduling writes.
+
 ## Model review
 
 Run `models check` from the project root on a regular cadence. It compares the Codex model catalog with the models that tiers and project agent profiles use, flags assigned models the runtime no longer offers, and lists models that are new since the last review. Claude Code aliases already track the newest model in each family, so a Claude change is only needed to move a tier across families. Run `models check --record` after the owner has reviewed the list.

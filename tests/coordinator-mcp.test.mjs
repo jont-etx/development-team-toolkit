@@ -177,3 +177,34 @@ test('MCP checks held grants and accepts checkpoint evidence from the requested 
   assert.equal((await call('check-held', { id: urgent.id, resource: stage, candidate })).structuredContent.result.generation, pending.generation);
   assert.equal((await call('release', { id: urgent.id, generation: pending.generation })).structuredContent.result.state, 'released');
 });
+
+
+test('MCP exposes a borrow deadline and quarantines the exact generation using its stored credential', async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), 'toolkit-mcp-borrow-')));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  assert.equal(spawnSync('git', ['init', '-q', project]).status, 0);
+  const mcp = connect(plugin);
+  t.after(mcp.close);
+  const call = async (operation, payload) => (await mcp.rpc('tools/call', {
+    name: 'coordinator_call', arguments: { operation, payload, project },
+  })).result;
+  const supervisor = (...args) => {
+    const result = spawnSync(process.execPath, [cli, 'coordinate', ...args],
+      { cwd: project, input: 'a'.repeat(64), encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const resource = 'resource:local-odoo-borrowed';
+  supervisor('authority-init');
+  const request = await call('request', { owner: 'tooling', resources: [resource] });
+  const { id } = request.structuredContent.result;
+  supervisor('authorize-odoo-borrow', id, 'fixture-clone');
+  const held = (await call('claim', { id })).structuredContent.result;
+  assert.equal(held.kind, 'borrowed');
+  await call('request', { owner: 'critical', resources: ['resource:local-odoo-critical'] });
+  const checked = (await call('check-held', { id, resource })).structuredContent.result;
+  assert.ok(Date.parse(checked.yield_by) > Date.now());
+  assert.equal((await call('fail-odoo-borrow', { id, generation: held.generation + 1, reason: 'wrong generation' })).isError, true);
+  const result = await call('fail-odoo-borrow', { id, generation: held.generation, reason: 'cleanup not verified' });
+  assert.equal(result.structuredContent.result.state, 'quarantined');
+  assert.equal((await call('check-held', { id, resource })).isError, true);
+});

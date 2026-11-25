@@ -11,8 +11,10 @@ const commitPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const staging = 'resource:staging';
 const isolatedOdoo = 'resource:local-odoo-isolated';
 const criticalOdoo = 'resource:local-odoo-critical';
+const borrowedOdoo = 'resource:local-odoo-borrowed';
+const borrowYieldMs = 60_000;
 const odooMaintenance = new Set(['resource:local-odoo', 'resource:test-runner']);
-const odooPools = new Map([[isolatedOdoo, 2], [criticalOdoo, 1]]);
+const odooPools = new Map([[isolatedOdoo, 2], [criticalOdoo, 1], [borrowedOdoo, 1]]);
 
 function gitPath(option) {
   try {
@@ -55,6 +57,7 @@ function normalizeResource(value, root) {
 function overlaps(left, right) {
   if (odooPools.has(left) && odooMaintenance.has(right)
       || odooPools.has(right) && odooMaintenance.has(left)) return true;
+  if ((left === borrowedOdoo && right === criticalOdoo) || (left === criticalOdoo && right === borrowedOdoo)) return true;
   if (odooPools.has(left) && left === right) return false;
   if (left === right) return true;
   if (!left.startsWith('file:') || !right.startsWith('file:')) return false;
@@ -84,9 +87,19 @@ function openStore(commonDir) {
 }
 
 // Runs once per store version; every Coordinator command used to repeat it.
-const storeVersion = 5;
+const storeVersion = 6;
 
 function migrate(db) {
+  if (db.prepare('PRAGMA user_version').get().user_version < 5) migrateToV5(db);
+  db.exec(`ALTER TABLE coordinator_grants_v5 RENAME TO coordinator_grants_v6;
+    CREATE VIEW coordinator_grants_v5 AS SELECT * FROM coordinator_grants_v6;
+    CREATE TABLE coordinator_odoo_borrows (
+      request_id TEXT PRIMARY KEY, clone_ref TEXT NOT NULL, yield_by TEXT
+    );
+    PRAGMA user_version = ${storeVersion}`);
+}
+
+function migrateToV5(db) {
   // Older scheduler binaries must not mutate grants without generation fencing.
   const priorTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('coordinator_requests', 'requests') ORDER BY name LIMIT 1").get();
   if (priorTable) db.exec(`ALTER TABLE ${priorTable.name} RENAME TO coordinator_grants`);
@@ -150,12 +163,11 @@ function migrate(db) {
       test_id TEXT PRIMARY KEY, candidate TEXT NOT NULL, approval_ref TEXT NOT NULL,
       staging_id TEXT UNIQUE, generation INTEGER, receipt_sha256 TEXT
     );`);
-  db.exec(`PRAGMA user_version = ${storeVersion}`);
 }
 
 function authenticate(db, id, capability) {
   if (!uuid.test(id ?? '') || !capabilityPattern.test(capability ?? '')) throw new Error('Invalid request credentials.');
-  const row = db.prepare('SELECT * FROM coordinator_grants_v5 WHERE id = ?').get(id);
+  const row = db.prepare('SELECT * FROM coordinator_grants_v6 WHERE id = ?').get(id);
   if (!row || !timingSafeEqual(Buffer.from(row.capability_hash), hash(capability))) {
     throw new Error('Invalid request credentials.');
   }
@@ -196,7 +208,7 @@ function audit(db, event, requestId, detail) {
 
 function hotfixHandoff(db) {
   return db.prepare(`SELECT h.*, r.state AS hotfix_state FROM coordinator_hotfix_v5 h
-    JOIN coordinator_grants_v5 r ON r.id = h.hotfix_id WHERE h.singleton = 1`).get();
+    JOIN coordinator_grants_v6 r ON r.id = h.hotfix_id WHERE h.singleton = 1`).get();
 }
 
 function handoffInProgress(handoff) {
@@ -362,6 +374,25 @@ function checkpointEvidence(db, resources, path) {
     : safeRef(evidence[name], 'checkpoint reference')]));
 }
 
+function criticalPending(db) {
+  return db.prepare(`SELECT 1 FROM coordinator_grants_v6 g, json_each(g.resources) r
+    WHERE g.state IN ('held', 'queued') AND r.value = ? LIMIT 1`).get(criticalOdoo);
+}
+
+function quarantineGrant(db, row, reason) {
+  db.prepare('INSERT INTO coordinator_quarantine VALUES (?, ?, ?)').run(row.id, row.capability_hash, reason);
+  db.prepare('UPDATE coordinator_grants_v6 SET capability_hash = ? WHERE id = ?').run(hash(randomBytes(32)), row.id);
+  audit(db, 'quarantine', row.id, { reason });
+}
+
+function expireBorrowCheckpoints(db) {
+  const due = db.prepare(`SELECT g.* FROM coordinator_grants_v6 g
+    JOIN coordinator_odoo_borrows b ON b.request_id = g.id
+    LEFT JOIN coordinator_quarantine q ON q.request_id = g.id
+    WHERE g.state = 'held' AND b.yield_by <= ? AND q.request_id IS NULL`).all(now());
+  for (const row of due) quarantineGrant(db, row, 'Borrow checkpoint deadline expired without verified settlement.');
+}
+
 async function readCapabilities(count) {
   let input = '';
   for await (const chunk of process.stdin) {
@@ -387,7 +418,8 @@ export async function coordinate(args, { loadPolicy } = {}) {
     handoff: [1], quarantine: [2], recover: [2, 3], withdraw: [2], claim: [1], release: [1, 2, 3],
     cancel: [1], 'check-held': [2, 3], 'authorize-hotfix': [4, 6], 'checkpoint-hotfix': [3],
     'authorize-release': [2], 'release-check': [4], 'authorize-critical-test': [3],
-    'request-hotfix-priority': [4] };
+    'request-hotfix-priority': [4], 'authorize-odoo-borrow': [2],
+    'settle-odoo-borrow': [3], 'fail-odoo-borrow': [3] };
   if (command !== 'request' && !Object.hasOwn(counts, command)) {
     throw new Error(`Usage: coordinator request|${Object.keys(counts).join('|')}`);
   }
@@ -395,7 +427,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
   const secretCount = ['handoff', 'recover', 'request-hotfix-priority'].includes(command) ? 2
     : ['authority-init', 'policy-sync', 'quarantine', 'withdraw', 'claim', 'release', 'cancel',
       'check-held', 'authorize-hotfix', 'checkpoint-hotfix', 'authorize-release', 'release-check',
-      'authorize-critical-test'].includes(command) ? 1 : 0;
+      'authorize-critical-test', 'authorize-odoo-borrow', 'settle-odoo-borrow', 'fail-odoo-borrow'].includes(command) ? 1 : 0;
   const secrets = secretCount ? await readCapabilities(secretCount) : [];
   const [capability, nextCapability] = secrets;
   let owner;
@@ -406,6 +438,9 @@ export async function coordinate(args, { loadPolicy } = {}) {
       throw new Error('Request requires an owner and 1 to 64 resources.');
     }
     newResources = [...new Set(values.slice(1).map((value) => normalizeResource(value, root)))].sort();
+    if (newResources.includes(borrowedOdoo) && newResources.length !== 1) {
+      throw new Error('A borrowed Odoo slot must be requested on its own.');
+    }
     const pools = newResources.filter((resource) => odooPools.has(resource));
     if (pools.length && (pools.length > 1 || newResources.some((resource) => odooMaintenance.has(resource) || resource === staging))) {
       throw new Error('Use one isolated Odoo slot without maintenance or staging resources.');
@@ -413,6 +448,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
   }
   const db = openStore(commonDir);
   try {
+    transaction(db, () => expireBorrowCheckpoints(db));
     let proposedPolicy;
     let expectedPolicyRevision;
     if (command === 'policy-sync') {
@@ -422,7 +458,8 @@ export async function coordinate(args, { loadPolicy } = {}) {
     }
     if (command === 'status') {
       return transaction(db, () => {
-        const rows = db.prepare('SELECT id, owner, resources, state, requested_at, claimed_at, generation FROM coordinator_grants_v5 ORDER BY sequence').all();
+        const rows = db.prepare(`SELECT id, owner, resources, state, requested_at, claimed_at, generation, b.yield_by
+          FROM coordinator_grants_v6 LEFT JOIN coordinator_odoo_borrows b ON b.request_id = id ORDER BY sequence`).all();
         const quarantined = new Set(db.prepare('SELECT request_id FROM coordinator_quarantine').all().map((row) => row.request_id));
         const authority = db.prepare('SELECT epoch FROM coordinator_authority WHERE singleton = 1').get();
         const policy = db.prepare('SELECT fixtures FROM coordinator_policy WHERE singleton = 1').get();
@@ -433,8 +470,9 @@ export async function coordinate(args, { loadPolicy } = {}) {
           FROM coordinator_critical_tests WHERE staging_id IS NOT NULL`).all()
           .map(({ staging_id, ...proof }) => [staging_id, proof]));
         return { epoch: authority?.epoch ?? null, fixtures: policy ? JSON.parse(policy.fixtures) : {},
-          requests: rows.map((row) => ({ ...row, state: quarantined.has(row.id) ? 'quarantined' : row.id === suspended ? 'suspended' : row.state,
+          requests: rows.map(({ yield_by, ...row }) => ({ ...row, state: quarantined.has(row.id) ? 'quarantined' : row.id === suspended ? 'suspended' : row.state,
             resources: JSON.parse(row.resources), age_seconds: age(row),
+            ...(yield_by ? { yield_by } : {}),
             ...(priority.has(row.id) ? { ...priority.get(row.id),
               priority: row.id === handoff?.hotfix_id ? 'authorized' : 'verification-requested' } : {}) })) };
       }, 'DEFERRED');
@@ -468,7 +506,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
         const current = db.prepare('SELECT fixtures FROM coordinator_policy WHERE singleton = 1').get();
         const next = JSON.stringify(proposedPolicy);
         if ((!current || current.fixtures !== next)
-            && db.prepare("SELECT 1 FROM coordinator_grants_v5 WHERE state IN ('queued', 'held') LIMIT 1").get()) {
+            && db.prepare("SELECT 1 FROM coordinator_grants_v6 WHERE state IN ('queued', 'held') LIMIT 1").get()) {
           throw new Error('Cannot change fixture policy while requests are active.');
         }
         db.prepare('INSERT INTO coordinator_policy VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET fixtures = excluded.fixtures').run(next);
@@ -480,20 +518,58 @@ export async function coordinate(args, { loadPolicy } = {}) {
         const capability = randomBytes(32).toString('hex');
         reserveCapability(db, capability);
         // Finished requests leave the queue after a week; the audit log keeps their history.
-        db.prepare(`DELETE FROM coordinator_grants_v5 WHERE state IN ('released', 'cancelled')
+        db.prepare(`DELETE FROM coordinator_odoo_borrows WHERE request_id IN
+          (SELECT id FROM coordinator_grants_v6 WHERE state IN ('released', 'cancelled')
+          AND (requested_at IS NULL OR requested_at < ?))`).run(new Date(Date.now() - pruneAfterMs).toISOString());
+        db.prepare(`DELETE FROM coordinator_grants_v6 WHERE state IN ('released', 'cancelled')
           AND (requested_at IS NULL OR requested_at < ?)
           AND id NOT IN (SELECT hotfix_id FROM coordinator_hotfix_v5)`)
           .run(new Date(Date.now() - pruneAfterMs).toISOString());
-        db.prepare('INSERT INTO coordinator_grants_v5 (id, capability_hash, owner, resources, state, requested_at) VALUES (?, ?, ?, ?, ?, ?)')
+        db.prepare('INSERT INTO coordinator_grants_v6 (id, capability_hash, owner, resources, state, requested_at) VALUES (?, ?, ?, ?, ?, ?)')
           .run(id, hash(capability), owner, JSON.stringify(newResources), 'queued', now());
+        if (newResources.includes(criticalOdoo)) {
+          const due = new Date(Date.now() + borrowYieldMs).toISOString();
+          db.prepare(`UPDATE coordinator_odoo_borrows SET yield_by = ? WHERE yield_by IS NULL AND request_id IN
+            (SELECT id FROM coordinator_grants_v6 WHERE state = 'held')`).run(due);
+        }
         return { id, capability, state: 'queued' };
       }
       const handoff = hotfixHandoff(db);
+      if (command === 'authorize-odoo-borrow' || command === 'settle-odoo-borrow') {
+        requireAuthority(db, capability);
+        const [id, value, path] = values;
+        const row = db.prepare('SELECT * FROM coordinator_grants_v6 WHERE id = ?').get(id);
+        if (!row || !JSON.parse(row.resources).includes(borrowedOdoo)) throw new Error('Borrowed Odoo request required.');
+        if (command === 'authorize-odoo-borrow') {
+          if (row.state !== 'queued' || criticalPending(db)) throw new Error('Borrow needs a queued request and no pending Critical work.');
+          const clone = safeRef(value, 'owned disposable clone reference');
+          refuseCredentialInAudit(db, clone);
+          db.prepare('INSERT INTO coordinator_odoo_borrows (request_id, clone_ref) VALUES (?, ?)').run(id, clone);
+          audit(db, command, id, { clone });
+          return { id, state: 'authorized' };
+        }
+        if (row.state !== 'held') throw new Error('Held borrowed grant required.');
+        requireGeneration(row, value);
+        const borrow = db.prepare('SELECT clone_ref FROM coordinator_odoo_borrows WHERE request_id = ?').get(id);
+        const evidence = readEvidence(path, ['request', 'generation', 'clone', 'stop', 'rollback', 'cleanup'], 'Borrow settlement');
+        if (evidence.request !== id || evidence.generation !== row.generation || evidence.clone !== borrow?.clone_ref) {
+          throw new Error('Borrow settlement must match the request, generation and authorized clone.');
+        }
+        for (const name of ['stop', 'rollback']) safeRef(evidence[name], name + ' evidence reference');
+        const method = fixturePolicy(db)[borrowedOdoo];
+        if (method) cleanupRecord(evidence.cleanup, method);
+        else safeRef(evidence.cleanup, 'cleanup evidence reference');
+        refuseCredentialInAudit(db, JSON.stringify(evidence));
+        db.prepare("UPDATE coordinator_grants_v6 SET state = 'released' WHERE id = ?").run(id);
+        db.prepare('DELETE FROM coordinator_quarantine WHERE request_id = ?').run(id);
+        audit(db, command, id, evidence);
+        return { state: 'released' };
+      }
       if (command === 'authorize-critical-test') {
         requireAuthority(db, capability);
         const [id, candidate, reference] = values;
         if (!uuid.test(id) || !commitPattern.test(candidate)) throw new Error('Critical approval needs an exact candidate.');
-        const test = db.prepare('SELECT resources, state FROM coordinator_grants_v5 WHERE id = ?').get(id);
+        const test = db.prepare('SELECT resources, state FROM coordinator_grants_v6 WHERE id = ?').get(id);
         if (test?.state !== 'queued' || !JSON.parse(test.resources).includes(criticalOdoo)) {
           throw new Error('Critical approval needs a queued Critical test request.');
         }
@@ -501,7 +577,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
         refuseCredentialInAudit(db, approvalRef);
         db.prepare('INSERT INTO coordinator_critical_tests (test_id, candidate, approval_ref) VALUES (?, ?, ?)')
           .run(id, candidate, approvalRef);
-        db.prepare('UPDATE coordinator_grants_v5 SET grant_fenced = 1 WHERE id = ?').run(id);
+        db.prepare('UPDATE coordinator_grants_v6 SET grant_fenced = 1 WHERE id = ?').run(id);
         audit(db, 'authorize-critical-test', id, { candidate, approvalRef });
         return { id, candidate, state: 'authorized' };
       }
@@ -512,7 +588,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
         const record = releaseRecord(input);
         const serialized = JSON.stringify(record);
         refuseCredentialInAudit(db, serialized);
-        const row = db.prepare('SELECT * FROM coordinator_grants_v5 WHERE id = ?').get(id);
+        const row = db.prepare('SELECT * FROM coordinator_grants_v6 WHERE id = ?').get(id);
         if (!row || row.state !== 'held' || !JSON.parse(row.resources).includes(staging)
             || row.generation !== record.generation
             || db.prepare('SELECT 1 FROM coordinator_quarantine WHERE request_id = ?').get(id)) {
@@ -531,13 +607,13 @@ export async function coordinate(args, { loadPolicy } = {}) {
           throw new Error('Hotfix approval requires an exact candidate and an owner or Mark sign-off.');
         }
         if (handoff) throw new Error('A staging hotfix is already authorized or awaiting holder resumption.');
-        const hotfix = db.prepare('SELECT resources, state FROM coordinator_grants_v5 WHERE id = ?').get(id);
+        const hotfix = db.prepare('SELECT resources, state FROM coordinator_grants_v6 WHERE id = ?').get(id);
         if (hotfix?.state !== 'queued' || !JSON.parse(hotfix.resources).includes(staging)) {
           throw new Error('Only a queued staging request can be authorized as a hotfix.');
         }
         const tested = db.prepare(`SELECT c.*, g.generation AS current_generation, g.state AS current_state,
           q.request_id AS quarantined FROM coordinator_critical_tests c
-          LEFT JOIN coordinator_grants_v5 g ON g.id = c.test_id
+          LEFT JOIN coordinator_grants_v6 g ON g.id = c.test_id
           LEFT JOIN coordinator_quarantine q ON q.request_id = c.test_id
           WHERE c.staging_id = ?`).get(id);
         if (tested ? tested.candidate !== candidate || String(tested.generation) !== verifiedGeneration
@@ -557,12 +633,12 @@ export async function coordinate(args, { loadPolicy } = {}) {
       if (command === 'withdraw') {
         requireAuthority(db, capability);
         if (!uuid.test(values[0] ?? '')) throw new Error('Invalid request ID.');
-        const row = db.prepare('SELECT state FROM coordinator_grants_v5 WHERE id = ?').get(values[0]);
+        const row = db.prepare('SELECT state FROM coordinator_grants_v6 WHERE id = ?').get(values[0]);
         if (!row) throw new Error('Unknown request.');
         if (row.state !== 'queued') throw new Error('Only queued requests can be withdrawn. Quarantine held requests instead.');
         if (handoffInProgress(handoff) && values[0] === handoff.holder_id) throw new Error('Cannot withdraw a suspended holder.');
         const stopRef = safeRef(values[1], 'withdrawal reference');
-        db.prepare("UPDATE coordinator_grants_v5 SET state = 'cancelled' WHERE id = ?").run(values[0]);
+        db.prepare("UPDATE coordinator_grants_v6 SET state = 'cancelled' WHERE id = ?").run(values[0]);
         finishRequest(db, values[0]);
         audit(db, 'withdraw', values[0], { stopRef });
         return { state: 'cancelled' };
@@ -570,17 +646,16 @@ export async function coordinate(args, { loadPolicy } = {}) {
       if (command === 'quarantine' || command === 'recover') {
         requireAuthority(db, capability);
         if (!uuid.test(values[0] ?? '')) throw new Error('Invalid request ID.');
-        const row = db.prepare('SELECT * FROM coordinator_grants_v5 WHERE id = ?').get(values[0]);
+        const row = db.prepare('SELECT * FROM coordinator_grants_v6 WHERE id = ?').get(values[0]);
         if (!row) throw new Error('Unknown request.');
         const quarantine = db.prepare('SELECT previous_hash FROM coordinator_quarantine WHERE request_id = ?').get(row.id);
         if (command === 'quarantine') {
           if (row.state !== 'held' || quarantine) throw new Error('Only held requests can be quarantined.');
           const reason = safeRef(values[1], 'quarantine reason');
-          db.prepare('INSERT INTO coordinator_quarantine VALUES (?, ?, ?)').run(row.id, row.capability_hash, reason);
-          db.prepare('UPDATE coordinator_grants_v5 SET capability_hash = ? WHERE id = ?').run(hash(randomBytes(32)), row.id);
-          audit(db, 'quarantine', row.id, { reason });
+          quarantineGrant(db, row, reason);
           return { state: 'quarantined' };
         }
+        if (JSON.parse(row.resources).includes(borrowedOdoo)) throw new Error('Use supervisor settlement for a held borrow, or a fresh request for queued work.');
         const stopRef = safeRef(values[1], 'stop reference');
         if (row.state !== 'queued' && !(row.state === 'held' && quarantine)) throw new Error('Held requests must be quarantined before recovery.');
         const oldHash = quarantine ? quarantine.previous_hash : row.capability_hash;
@@ -588,13 +663,23 @@ export async function coordinate(args, { loadPolicy } = {}) {
         const cleanup = quarantine ? cleanupEvidence(db, row, values[2]) : {};
         if (!quarantine && values[2]) throw new Error('Queued recovery does not accept cleanup evidence.');
         reserveCapability(db, nextCapability);
-        db.prepare("UPDATE coordinator_grants_v5 SET capability_hash = ?, state = 'queued', claimed_at = NULL WHERE id = ?").run(hash(nextCapability), row.id);
+        db.prepare("UPDATE coordinator_grants_v6 SET capability_hash = ?, state = 'queued', claimed_at = NULL WHERE id = ?").run(hash(nextCapability), row.id);
         db.prepare('DELETE FROM coordinator_quarantine WHERE request_id = ?').run(row.id);
         audit(db, 'recover', row.id, { stopRef, cleanup });
         return { state: 'queued' };
       }
       const row = authenticate(db, values[0], capability);
       const resources = JSON.parse(row.resources);
+      const isBorrow = resources.includes(borrowedOdoo);
+      const borrowed = isBorrow ? db.prepare('SELECT clone_ref, yield_by FROM coordinator_odoo_borrows WHERE request_id = ?').get(row.id) : null;
+      if (command === 'fail-odoo-borrow') {
+        if (!borrowed || row.state !== 'held') throw new Error('Held borrowed grant required.');
+        requireGeneration(row, values[1]);
+        const reason = safeRef(values[2], 'borrow cleanup failure');
+        refuseCredentialInAudit(db, reason);
+        quarantineGrant(db, row, reason);
+        return { state: 'quarantined' };
+      }
       const critical = resources.includes(criticalOdoo)
         ? db.prepare('SELECT * FROM coordinator_critical_tests WHERE test_id = ?').get(row.id)
         : null;
@@ -647,7 +732,8 @@ export async function coordinate(args, { loadPolicy } = {}) {
             || (critical && candidate !== critical.candidate)) {
           throw new Error('Hotfix grant does not match the exact authorized candidate.');
         }
-        return { project: commonDir, id: row.id, generation: row.generation };
+        return { project: commonDir, id: row.id, generation: row.generation,
+          ...(borrowed ? { kind: 'borrowed', clone: borrowed.clone_ref, yield_by: borrowed.yield_by } : {}) };
       }
       if (command === 'checkpoint-hotfix') {
         if (row.state !== 'held' || !resources.includes(staging)
@@ -658,27 +744,32 @@ export async function coordinate(args, { loadPolicy } = {}) {
         const evidence = checkpointEvidence(db, resources, values[2]);
         refuseCredentialInAudit(db, JSON.stringify(evidence));
         db.prepare('UPDATE coordinator_hotfix_v5 SET holder_id = ? WHERE singleton = 1').run(row.id);
-        db.prepare("UPDATE coordinator_grants_v5 SET state = 'queued', claimed_at = NULL WHERE id = ?").run(row.id);
-        db.prepare('UPDATE coordinator_grants_v5 SET grant_fenced = 1 WHERE id IN (?, ?)').run(row.id, handoff.hotfix_id);
+        db.prepare("UPDATE coordinator_grants_v6 SET state = 'queued', claimed_at = NULL WHERE id = ?").run(row.id);
+        db.prepare('UPDATE coordinator_grants_v6 SET grant_fenced = 1 WHERE id IN (?, ?)').run(row.id, handoff.hotfix_id);
         audit(db, 'checkpoint-hotfix', row.id, { generation: row.generation, hotfix: handoff.hotfix_id, evidence });
         return { state: 'suspended' };
       }
       if (command === 'claim') {
-        if (row.state === 'held') return { state: 'held', generation: row.generation };
+        const borrowDetails = borrowed ? { kind: 'borrowed', clone: borrowed.clone_ref, yield_by: borrowed.yield_by } : {};
+        if (row.state === 'held') return { state: 'held', generation: row.generation, ...borrowDetails };
         if (row.state !== 'queued') throw new Error('Only queued requests can be claimed.');
         if (handoffInProgress(handoff) && row.id === handoff.holder_id) return { state: 'queued' };
         const pool = resources.find((resource) => odooPools.has(resource));
+        const hasPendingCritical = Boolean(criticalPending(db));
+        if (isBorrow && (!borrowed || hasPendingCritical)) return { state: 'queued' };
         if (pool === criticalOdoo && !critical) return { state: 'queued' };
         const priorityRequested = db.prepare('SELECT 1 FROM coordinator_critical_tests WHERE staging_id = ?');
         if (row.id !== handoff?.hotfix_id && priorityRequested.get(row.id)) return { state: 'queued' };
         const rank = queueRank(row.id, handoff);
-        const others = db.prepare(`SELECT g.id, g.sequence, g.state, g.resources, c.test_id AS critical_approved
-          FROM coordinator_grants_v5 g LEFT JOIN coordinator_critical_tests c ON c.test_id = g.id
+        const others = db.prepare(`SELECT g.id, g.sequence, g.state, g.resources, c.test_id AS critical_approved, b.request_id AS borrow_approved
+          FROM coordinator_grants_v6 g LEFT JOIN coordinator_critical_tests c ON c.test_id = g.id
+          LEFT JOIN coordinator_odoo_borrows b ON b.request_id = g.id
           WHERE g.id != ? AND g.state IN ('held', 'queued')`).all(row.id);
         let enqueuedInPool = 0;
         const blocked = others.some((other) => {
           const competing = JSON.parse(other.resources);
-          if (other.state === 'queued' && ((competing.includes(criticalOdoo) && !other.critical_approved)
+          if (other.state === 'queued' && ((competing.includes(borrowedOdoo) && (hasPendingCritical || !other.borrow_approved))
+              || (competing.includes(criticalOdoo) && !other.critical_approved)
               || (other.id !== handoff?.hotfix_id && priorityRequested.get(other.id)))) return false;
           const otherRank = queueRank(other.id, handoff);
           if (other.state !== 'held' && !(otherRank < rank || (otherRank === rank && other.sequence < row.sequence))) return false;
@@ -687,26 +778,27 @@ export async function coordinate(args, { loadPolicy } = {}) {
         });
         if (blocked || (pool && enqueuedInPool >= odooPools.get(pool))) return { state: 'queued' };
         const generation = audit(db, 'claim', row.id, {});
-        db.prepare("UPDATE coordinator_grants_v5 SET state = 'held', claimed_at = ?, generation = ? WHERE id = ?")
+        db.prepare("UPDATE coordinator_grants_v6 SET state = 'held', claimed_at = ?, generation = ? WHERE id = ?")
           .run(now(), generation, row.id);
         if (row.id === handoff?.holder_id) finishRequest(db, row.id);
-        return { state: 'held', generation };
+        return { state: 'held', generation, ...borrowDetails };
       }
       if (command === 'release') {
+        if (isBorrow) throw new Error('Borrowed Odoo grants require verified supervisor settlement.');
         if (row.state !== 'held') throw new Error('Only held requests can be released.');
         const options = values.slice(1);
         const generation = options.at(-1)?.startsWith('--generation=') ? options.pop().slice('--generation='.length) : undefined;
         if (options.length > 1) throw new Error('Invalid release arguments.');
         if (row.grant_fenced || generation !== undefined) requireGeneration(row, generation);
         const cleanup = cleanupEvidence(db, row, options[0]);
-        db.prepare("UPDATE coordinator_grants_v5 SET state = 'released' WHERE id = ?").run(row.id);
+        db.prepare("UPDATE coordinator_grants_v6 SET state = 'released' WHERE id = ?").run(row.id);
         finishRequest(db, row.id);
         audit(db, 'release', row.id, { cleanup });
         return { state: 'released' };
       }
       if (row.state !== 'queued') throw new Error('Only queued requests can be cancelled.');
       if (handoffInProgress(handoff) && row.id === handoff.holder_id) throw new Error('Cannot cancel a suspended holder.');
-      db.prepare("UPDATE coordinator_grants_v5 SET state = 'cancelled' WHERE id = ?").run(row.id);
+      db.prepare("UPDATE coordinator_grants_v6 SET state = 'cancelled' WHERE id = ?").run(row.id);
       finishRequest(db, row.id);
       audit(db, 'cancel', row.id, {});
       return { state: 'cancelled' };

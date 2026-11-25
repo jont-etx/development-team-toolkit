@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -66,6 +67,166 @@ async function denied(cwd, args, input = '') {
 
 const request = (cwd, owner, ...resources) => command(cwd, ['request', owner, ...resources]);
 const act = (cwd, action, ticket, ...args) => command(cwd, [action, ticket.id, ...args], ticket.capability);
+
+const borrowedSlot = 'resource:local-odoo-borrowed';
+const criticalSlot = 'resource:local-odoo-critical';
+const borrowClone = 'owned-disposable-clone';
+const grantGeneration = (grant) => String(grant.generation);
+const approveBorrow = (project, ticket) => command(project,
+  ['authorize-odoo-borrow', ticket.id, borrowClone], supervisor);
+
+test('a borrowed third slot yields its exact generation and keeps regular FIFO and staging priority isolated', async (t) => {
+  const { root, project, worktree } = await fixture(t);
+  const regular = 'resource:local-odoo-isolated';
+  await command(project, ['authority-init'], supervisor);
+  const regularTickets = [];
+  for (const owner of ['a', 'b', 'c', 'd']) regularTickets.push(await request(project, owner, regular));
+  const [a, b, c, d] = regularTickets;
+  assert.equal((await act(project, 'claim', a)).state, 'held');
+  assert.equal((await act(project, 'claim', b)).state, 'held');
+  const borrow = await request(project, 'tooling', borrowedSlot);
+  const competitor = await request(worktree, 'tooling', borrowedSlot);
+  assert.equal((await act(project, 'claim', borrow)).state, 'queued');
+  await denied(project, ['authorize-odoo-borrow', borrow.id, borrowClone], borrow.capability);
+  await approveBorrow(project, borrow);
+  await approveBorrow(project, competitor);
+  const [held, waiting] = await Promise.all([act(project, 'claim', borrow), act(worktree, 'claim', competitor)]);
+  assert.equal(held.kind, 'borrowed');
+  assert.equal(held.clone, borrowClone);
+  assert.equal(held.yield_by, null);
+  assert.equal(waiting.state, 'queued');
+  const stage = await request(project, 'tooling', 'resource:staging');
+  await denied(project, ['request-hotfix-priority', borrow.id, grantGeneration(held), stage.id, 'e'.repeat(64)],
+    borrow.capability + '\n' + stage.capability);
+  await denied(project, ['authorize-critical-test', borrow.id, 'a'.repeat(40), 'owner-approved'], supervisor);
+
+  const clone = join(root, 'borrowed-clone.sqlite');
+  const child = spawn(process.execPath, ['-e', `
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('CREATE TABLE scratch (id); BEGIN; INSERT INTO scratch VALUES (1)');
+    process.stdin.once('data', () => { db.exec('ROLLBACK'); db.close(); process.stdin.destroy(); });
+    console.log('checkpoint-ready');
+  `, clone], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const stopped = once(child, 'exit');
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const [ready] = await once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) });
+  assert.match(ready.toString(), /checkpoint-ready/);
+
+  const critical = await request(worktree, 'hot-work', criticalSlot);
+  const check = await act(project, 'check-held', borrow, borrowedSlot);
+  assert.ok(Date.parse(check.yield_by) > Date.now());
+  assert.equal((await act(worktree, 'claim', competitor)).state, 'queued');
+  await command(project, ['authorize-critical-test', critical.id, 'a'.repeat(40), 'owner-approved'], supervisor);
+  assert.equal((await act(worktree, 'claim', critical)).state, 'queued');
+  child.stdin.end('checkpoint');
+  assert.deepEqual(await stopped, [0, null]);
+  const cloneDb = new DatabaseSync(clone);
+  try {
+    assert.equal(cloneDb.prepare('SELECT count(*) AS count FROM scratch').get().count, 0);
+  } finally {
+    cloneDb.close();
+  }
+  await rm(clone);
+  await assert.rejects(access(clone), { code: 'ENOENT' });
+  const receipt = join(root, 'cleanup.json');
+  await writeFile(receipt, JSON.stringify({ request: borrow.id, generation: held.generation,
+    clone: borrowClone, stop: 'owned child exited', rollback: 'database baseline unchanged', cleanup: 'fixture removed' }));
+  await denied(project, ['release', borrow.id, '--generation=' + grantGeneration(held)], borrow.capability);
+  await denied(project, ['settle-odoo-borrow', borrow.id, String(held.generation + 1), receipt], supervisor);
+  await denied(project, ['settle-odoo-borrow', borrow.id, grantGeneration(held), receipt], borrow.capability);
+  assert.equal((await command(project, ['settle-odoo-borrow', borrow.id, grantGeneration(held), receipt], supervisor)).state, 'released');
+  const hot = await act(worktree, 'claim', critical);
+  assert.equal(hot.state, 'held');
+  assert.equal((await act(worktree, 'claim', competitor)).state, 'queued');
+  assert.equal((await act(project, 'claim', c)).state, 'queued');
+  await act(project, 'release', a);
+  assert.equal((await act(project, 'claim', d)).state, 'queued');
+  assert.equal((await act(project, 'claim', c)).state, 'held');
+  await act(worktree, 'release', critical, '--generation=' + grantGeneration(hot));
+  assert.equal((await act(worktree, 'claim', competitor)).kind, 'borrowed');
+});
+
+test('failed or expired borrow cleanup quarantines the slot and unauthorised returns cannot free it', async (t) => {
+  const { root, project } = await fixture(t);
+  await command(project, ['authority-init'], supervisor);
+  await writeFile(join(project, 'borrow-policy.json'), JSON.stringify({
+    schemaVersion: 1, id: 'clean-repo', title: 'Clean repo',
+    coordinator: { fixtures: { [borrowedSlot]: 'drop-owned-clone' } },
+  }));
+  assert.equal((await invoke(project, ['save', 'borrow-policy.json'])).status, 0);
+  await command(project, ['policy-sync'], supervisor);
+  for (const reported of [true, false]) {
+    const borrow = await request(project, 'tooling', borrowedSlot);
+    await approveBorrow(project, borrow);
+    const held = await act(project, 'claim', borrow);
+    const critical = await request(project, 'critical', criticalSlot);
+    await command(project, ['authorize-critical-test', critical.id, 'a'.repeat(40), 'owner-approved'], supervisor);
+    await denied(project, ['fail-odoo-borrow', borrow.id, String(held.generation + 1), 'cleanup failed'], borrow.capability);
+    if (reported) {
+      assert.equal((await act(project, 'fail-odoo-borrow', borrow, grantGeneration(held), 'cleanup failed')).state, 'quarantined');
+    } else {
+      const db = new DatabaseSync(join(project, '.git', 'development-team-coordinator.sqlite'));
+      db.prepare('UPDATE coordinator_odoo_borrows SET yield_by = ? WHERE request_id = ?').run('2000-01-01T00:00:00.000Z', borrow.id);
+      db.close();
+    }
+    const { requests } = await command(project, ['status']);
+    assert.equal(requests.find((row) => row.id === borrow.id).state, 'quarantined');
+    await denied(project, ['check-held', borrow.id, borrowedSlot], borrow.capability);
+    await denied(project, ['settle-odoo-borrow', borrow.id, grantGeneration(held), join(root, 'missing.json')], supervisor);
+    assert.equal((await act(project, 'claim', critical)).state, 'queued');
+    const receipt = join(root, 'cleanup.json');
+    const proof = { request: borrow.id, generation: held.generation,
+      clone: borrowClone, stop: 'exited', rollback: 'baseline checked' };
+    await writeFile(receipt, JSON.stringify({ ...proof, cleanup: 'removed' }));
+    await denied(project, ['settle-odoo-borrow', borrow.id, grantGeneration(held), receipt], supervisor);
+    const cleanup = { method: 'drop-owned-clone', ref: 'verified removal' };
+    await writeFile(receipt, JSON.stringify({ ...proof, clone: 'different-clone', cleanup }));
+    await denied(project, ['settle-odoo-borrow', borrow.id, grantGeneration(held), receipt], supervisor);
+    await writeFile(receipt, JSON.stringify({ ...proof, cleanup }));
+    await command(project, ['settle-odoo-borrow', borrow.id, grantGeneration(held), receipt], supervisor);
+    const hot = await act(project, 'claim', critical);
+    assert.equal(hot.state, 'held');
+    await act(project, 'release', critical, '--generation=' + grantGeneration(hot));
+  }
+});
+
+test('Critical arrival racing claim either blocks the borrow or checkpoints its held generation', async (t) => {
+  const { project, worktree } = await fixture(t);
+  await command(project, ['authority-init'], supervisor);
+  const borrow = await request(project, 'tooling', borrowedSlot);
+  await approveBorrow(project, borrow);
+  const [claim, critical] = await Promise.all([
+    act(project, 'claim', borrow), request(worktree, 'critical', criticalSlot),
+  ]);
+  const { requests } = await command(project, ['status']);
+  const result = requests.find((row) => row.id === borrow.id);
+  assert.equal(result.state, claim.state);
+  if (claim.state === 'held') {
+    assert.ok(Date.parse(result.yield_by) > Date.now());
+    assert.equal(result.generation, claim.generation);
+  } else {
+    assert.equal(claim.state, 'queued');
+    assert.equal((await act(project, 'claim', borrow)).state, 'queued');
+  }
+  await command(project, ['authorize-critical-test', critical.id, 'a'.repeat(40), 'owner-approved'], supervisor);
+  assert.equal((await act(worktree, 'claim', critical)).state, claim.state === 'held' ? 'queued' : 'held');
+});
+
+test('an older queued borrow cannot deadlock maintenance and a later Critical reservation', async (t) => {
+  const { project } = await fixture(t);
+  await command(project, ['authority-init'], supervisor);
+  const borrow = await request(project, 'tooling', borrowedSlot);
+  await approveBorrow(project, borrow);
+  const maintenance = await request(project, 'maintenance', 'resource:local-odoo');
+  const critical = await request(project, 'critical', criticalSlot);
+  await command(project, ['authorize-critical-test', critical.id, 'a'.repeat(40), 'owner-approved'], supervisor);
+  assert.equal((await act(project, 'claim', critical)).state, 'queued');
+  const held = await act(project, 'claim', maintenance);
+  assert.equal(held.state, 'held');
+  await act(project, 'release', maintenance);
+  assert.equal((await act(project, 'claim', critical)).state, 'held');
+});
 
 test('a reserved Critical slot requires exact approval and a passing run requests staging priority', async (t) => {
   const { root, project, worktree } = await fixture(t);
@@ -423,7 +584,7 @@ test('supervisor withdraws an abandoned queued request in one step and finished 
   // Age the finished requests past the one-week window; the next request prunes them.
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(join(project, '.git', 'development-team-coordinator.sqlite'));
-  db.prepare("UPDATE coordinator_grants_v5 SET requested_at = '2020-01-01T00:00:00.000Z' WHERE state != 'held'").run();
+  db.prepare("UPDATE coordinator_grants_v6 SET requested_at = '2020-01-01T00:00:00.000Z' WHERE state != 'held'").run();
   db.close();
   await request(project, 'later', 'resource:other');
   const remaining = (await command(project, ['status'])).requests.map((entry) => entry.owner);

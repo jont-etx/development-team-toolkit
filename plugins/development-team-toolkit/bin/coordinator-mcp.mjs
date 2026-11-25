@@ -17,6 +17,7 @@ const fields = {
   claim: [['id'], ['capability']],
   cancel: [['id'], ['capability']],
   release: [['id'], ['capability', 'cleanup_evidence', 'generation']],
+  'fail-odoo-borrow': [['id', 'generation', 'reason'], ['capability']],
   'check-held': [['id', 'resource'], ['capability', 'candidate']],
   'release-check': [['id', 'generation', 'candidate', 'mode'], ['capability']],
   'request-hotfix-priority': [['id', 'generation', 'staging_id', 'receipt_sha256'], ['capability', 'staging_capability']],
@@ -30,6 +31,7 @@ const tool = {
     'status takes {}. request takes owner and resources (strings such as file:src/app or resource:browser-qa) and returns an id; its private credential stays in local Git state, never in this result.',
     'claim, release and cancel take that id. release can also take cleanup_evidence, a project-relative evidence file.',
     'check-held takes id and resource, with candidate required for an authorized hotfix.',
+    'A borrowed Odoo grant exposes yield_by through check-held. Stop and verify the owned clone before supervisor settlement. fail-odoo-borrow quarantines an exact generation if cleanup fails.',
     'release-check returns the supervisor-authorized release record for the current held generation.',
     'Hotfix holders checkpoint through the local CLI with their capability on stdin.',
     'After an authorized Critical local test passes, request-hotfix-priority takes its id, generation, staging_id, and receipt_sha256 for supervisor verification.',
@@ -75,7 +77,7 @@ function credentialFile(project, id) {
 }
 
 async function withStoredCredential(project, operation, payload) {
-  if (!['claim', 'cancel', 'release', 'check-held', 'release-check', 'request-hotfix-priority'].includes(operation)
+  if (!['claim', 'cancel', 'release', 'check-held', 'release-check', 'request-hotfix-priority', 'fail-odoo-borrow'].includes(operation)
       || !payload || typeof payload !== 'object' || payload.capability !== undefined) return payload;
   if (!uuid.test(payload.id ?? '')) throw new Error('Invalid request ID.');
   try {
@@ -112,6 +114,10 @@ function commandFor(project, operation, payload) {
   }
   if (generation !== undefined && (!Number.isSafeInteger(generation) || generation < 1)) throw new Error('Invalid grant generation.');
   args.push(id);
+  if (operation === 'fail-odoo-borrow') {
+    if (!Number.isSafeInteger(generation) || typeof payload.reason !== 'string') throw new Error('Borrow failure needs a generation and reason.');
+    args.push(String(generation), payload.reason);
+  }
   if (operation === 'release-check') {
     if (!Number.isSafeInteger(generation) || generation < 1 || typeof candidate !== 'string'
         || !['scoped', 'hotfix'].includes(mode)) throw new Error('Invalid release check.');
