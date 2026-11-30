@@ -163,6 +163,10 @@ function migrate(db) {
     CREATE VIEW coordinator_grants_v5 AS SELECT * FROM coordinator_grants_v6;
     DROP VIEW coordinator_grants;
     CREATE VIEW coordinator_grants AS SELECT * FROM coordinator_grants_v6;
+    DROP VIEW requests;
+    CREATE VIEW requests AS SELECT * FROM coordinator_grants_v6;
+    DROP VIEW coordinator_requests;
+    CREATE VIEW coordinator_requests AS SELECT * FROM coordinator_grants_v6;
     PRAGMA user_version = ${storeVersion}`);
 }
 

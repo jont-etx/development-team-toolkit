@@ -152,8 +152,8 @@ test('concurrent claims yield one grant and legacy views cannot check or change 
   assert.equal(earlier.state, 'held');
   const db = new DatabaseSync(join(f.cwd, '.git', 'development-team-coordinator.sqlite'));
   try {
-    for (const legacy of ['requests', 'coordinator_grants', 'coordinator_grants_v5', 'coordinator_grants_v6']) {
-      assert.equal(db.prepare('SELECT id FROM ' + legacy + ' WHERE id = ?').get(first.id), undefined);
+    for (const legacy of ['requests', 'coordinator_requests', 'coordinator_grants', 'coordinator_grants_v5', 'coordinator_grants_v6']) {
+      assert.equal(db.prepare('SELECT id FROM ' + legacy + ' WHERE id = ?').get(first.id), undefined, legacy);
       assert.throws(() => db.prepare('UPDATE ' + legacy + " SET state = 'released'").run(), /cannot modify .*view/);
     }
   } finally {
