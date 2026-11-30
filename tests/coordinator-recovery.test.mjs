@@ -584,7 +584,7 @@ test('supervisor withdraws an abandoned queued request in one step and finished 
   // Age the finished requests past the one-week window; the next request prunes them.
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(join(project, '.git', 'development-team-coordinator.sqlite'));
-  db.prepare("UPDATE coordinator_grants_v6 SET requested_at = '2020-01-01T00:00:00.000Z' WHERE state != 'held'").run();
+  db.prepare("UPDATE coordinator_grants_v7 SET requested_at = '2020-01-01T00:00:00.000Z' WHERE state != 'held'").run();
   db.close();
   await request(project, 'later', 'resource:other');
   const remaining = (await command(project, ['status'])).requests.map((entry) => entry.owner);

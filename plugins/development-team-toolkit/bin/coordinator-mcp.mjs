@@ -14,7 +14,8 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const fields = {
   status: [[], []],
   request: [['owner', 'resources'], []],
-  claim: [['id'], ['capability']],
+  'request-routed': [['owner', 'candidate', 'routes'], ['depends_on']],
+  claim: [['id'], ['capability', 'resource']],
   cancel: [['id'], ['capability']],
   release: [['id'], ['capability', 'cleanup_evidence', 'generation']],
   'fail-odoo-borrow': [['id', 'generation', 'reason'], ['capability']],
@@ -29,6 +30,8 @@ const tool = {
     'Use the Development Team Toolkit queue for the project Git checkout.',
     'Pass project as the absolute path of the checkout you are working in.',
     'status takes {}. request takes owner and resources (strings such as file:src/app or resource:browser-qa) and returns an id; its private credential stays in local Git state, never in this result.',
+    'request-routed takes owner, exact candidate, eligible routine routes and optional depends_on request IDs.',
+    'claim can name a specific route the runner has verified. A routed claim returns its selected resource.',
     'claim, release and cancel take that id. release can also take cleanup_evidence, a project-relative evidence file.',
     'check-held takes id and resource, with candidate required for an authorized hotfix.',
     'A borrowed Odoo grant exposes yield_by through check-held. Stop and verify the owned clone before supervisor settlement. fail-odoo-borrow quarantines an exact generation if cleanup fails.',
@@ -106,6 +109,13 @@ function commandFor(project, operation, payload) {
     }
     return { args: [...args, owner, ...resources], input: '' };
   }
+  if (operation === 'request-routed') {
+    const { owner, candidate, routes, depends_on: dependsOn } = payload;
+    if (typeof owner !== 'string' || typeof candidate !== 'string' || !Array.isArray(routes)) {
+      throw new Error('Routed request needs an owner, exact candidate and route list.');
+    }
+    return { args: [...args, owner, JSON.stringify({ candidate, routes, dependsOn })], input: '' };
+  }
   if (operation === 'status') return { args, input: '' };
   const { id, capability, cleanup_evidence: evidence, generation, resource, candidate, mode } = payload;
   if (typeof id !== 'string' || !uuid.test(id) || typeof capability !== 'string' || !capabilityPattern.test(capability)
@@ -114,6 +124,10 @@ function commandFor(project, operation, payload) {
   }
   if (generation !== undefined && (!Number.isSafeInteger(generation) || generation < 1)) throw new Error('Invalid grant generation.');
   args.push(id);
+  if (operation === 'claim' && resource !== undefined) {
+    if (typeof resource !== 'string') throw new Error('Invalid claim resource.');
+    args.push(resource);
+  }
   if (operation === 'fail-odoo-borrow') {
     if (!Number.isSafeInteger(generation) || typeof payload.reason !== 'string') throw new Error('Borrow failure needs a generation and reason.');
     args.push(String(generation), payload.reason);
@@ -181,7 +195,7 @@ async function callTool(params) {
       input.staging_capability = (await readFile(credentialFile(directory, input.staging_id), 'utf8')).trim();
     }
     let result = await runCli(directory, commandFor(directory, operation, input));
-    if (operation === 'request') {
+    if (operation === 'request' || operation === 'request-routed') {
       const file = credentialFile(directory, result.id);
       await mkdir(join(file, '..'), { recursive: true });
       await writeFile(file, `${result.capability}\n`, { flag: 'wx', mode: 0o600 });

@@ -208,3 +208,24 @@ test('MCP exposes a borrow deadline and quarantines the exact generation using i
   assert.equal(result.structuredContent.result.state, 'quarantined');
   assert.equal((await call('check-held', { id, resource })).isError, true);
 });
+
+test('routed MCP requests store credentials and bind the candidate at launch', async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), 'toolkit-routed-mcp-')));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  assert.equal(spawnSync('git', ['init', '-q', project]).status, 0);
+  const mcp = connect(plugin);
+  t.after(mcp.close);
+  const call = async (operation, payload) => (await mcp.rpc('tools/call',
+    { name: 'coordinator_call', arguments: { operation, payload, project } })).result;
+  const candidate = 'a'.repeat(40);
+  const resource = 'resource:pop-odoo-slot-1';
+  const { structuredContent: { result: ticket } } = await call('request-routed', { owner: 'runner', candidate, routes: [resource] });
+  assert.equal(ticket.capability, undefined);
+  assert.equal(ticket.credential, 'stored locally');
+  const held = (await call('claim', { id: ticket.id, resource })).structuredContent.result;
+  assert.equal(held.resource, resource);
+  assert.equal((await call('check-held', { id: ticket.id, resource })).isError, true);
+  assert.equal((await call('check-held', { id: ticket.id, resource, candidate })).structuredContent.result.generation, held.generation);
+  assert.equal((await call('release', { id: ticket.id })).isError, true);
+  assert.equal((await call('release', { id: ticket.id, generation: held.generation })).structuredContent.result.state, 'released');
+});
