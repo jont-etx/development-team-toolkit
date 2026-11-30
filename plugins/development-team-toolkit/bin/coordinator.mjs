@@ -27,7 +27,7 @@ function routedRequest(value) {
   if (value.length > 4096) throw new Error('Routing request is too large.');
   const entry = JSON.parse(value);
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Invalid routed request.');
-  const { candidate, routes, dependsOn = [], ...extra } = entry;
+  const { candidate, routes, dependsOn = [], availableRoutes, ...extra } = entry;
   if (Object.keys(extra).length || typeof candidate !== 'string' || !commitPattern.test(candidate)
       || !Array.isArray(routes) || !routes.length || routes.length > routeSlots.size
       || routes.some((route) => !routeSlots.has(route)) || new Set(routes).size !== routes.length
@@ -35,15 +35,71 @@ function routedRequest(value) {
       || dependsOn.some((id) => typeof id !== 'string' || !uuid.test(id))) {
     throw new Error('Routing requires an exact candidate, eligible routine resources and valid prerequisites.');
   }
-  return { candidate, routes, dependsOn };
+  const available = availableRoutes === undefined ? routes : availableRoutes;
+  if (!Array.isArray(available) || new Set(available).size !== available.length
+      || available.some((route) => !routes.includes(route))) {
+    throw new Error('Routing availability requires a distinct subset of the declared routes.');
+  }
+  // declared is what the audit records; available is what the job row may offer.
+  return { declared: { candidate, routes, dependsOn }, available: routes.filter((route) => available.includes(route)) };
 }
 
-function routingPlan(db) {
-  const rows = db.prepare(`SELECT g.id, g.sequence, g.resources, g.state, r.routes, r.dependencies,
+const historyBatch = 100;
+
+// The audit is never pruned and is the only record of declared and withdrawn routes; job rows hold current routes.
+// Reads only the named tickets' route events, through the (request_id, event) index.
+function routeHistory(db, tickets) {
+  const expected = new Map(tickets.map(({ id, candidate }) => [id, candidate]));
+  const requestIds = [...expected.keys()];
+  const histories = new Map(requestIds.map((id) => [id, { declared: null, withdrawn: [], damaged: false }]));
+  const admissions = new Map();
+  for (let start = 0; start < requestIds.length; start += historyBatch) {
+    const batch = requestIds.slice(start, start + historyBatch);
+    const events = db.prepare(`SELECT event, request_id, detail FROM coordinator_audit
+      WHERE request_id IN (${batch.map(() => '?').join(', ')})
+        AND event IN ('request-routed', 'route-admission-digest', 'withdraw-routed-route')
+      ORDER BY request_id, sequence`).all(...batch);
+    for (const { event, request_id: id, detail } of events) {
+      const history = histories.get(id);
+      let record;
+      try { record = JSON.parse(detail); } catch { /* unreadable evidence is handled below */ }
+      if (event === 'request-routed') {
+        let admission;
+        try { admission = routedRequest(detail).declared; } catch { /* invalid admission */ }
+        if (admissions.has(id) || admission?.candidate !== expected.get(id)
+            || JSON.stringify(admission) !== detail) {
+          history.invalidAdmission = true;
+        } else {
+          history.declared = admission.routes;
+        }
+        admissions.set(id, detail);
+      } else if (event === 'route-admission-digest') {
+        if (history.sealed || !admissions.has(id)
+            || record?.sha256 !== hash(admissions.get(id)).toString('hex')) {
+          history.invalidAdmission = true;
+        }
+        history.sealed = true;
+      } else if (routeSlots.has(record?.resource)
+          && (!history.declared || history.declared.includes(record.resource))) {
+        history.withdrawn.push(record.resource);
+      } else {
+        history.damaged = true;
+      }
+    }
+  }
+  for (const history of histories.values()) {
+    if (history.invalidAdmission) history.declared = null;
+  }
+  return histories;
+}
+
+function routingPlan(db, histories) {
+  const rows = db.prepare(`SELECT g.id, g.sequence, g.resources, g.state, r.candidate, r.routes, r.dependencies,
     r.approved, r.verified_digest FROM coordinator_grants_v7 g
     LEFT JOIN coordinator_routed_jobs r ON r.id = g.id WHERE r.id IS NOT NULL OR g.state IN ('queued', 'held')`)
     .all().map((row) => ({ ...row, resources: JSON.parse(row.resources) }));
   const held = rows.filter((row) => row.state === 'held');
+  histories ??= routeHistory(db, rows.filter((row) => row.routes && row.state === 'queued'));
   const routineFixedRoute = (row) => row.resources.find((resource) => routeSlots.has(resource));
   const queuedFixed = rows.filter((row) => row.state === 'queued' && !row.routes);
   const openSlots = [...routeSlots].flatMap(([resource, slots]) =>
@@ -53,6 +109,11 @@ function routingPlan(db) {
     const fixedRoute = routineFixedRoute(row);
     if (!row.routes && (row.state !== 'queued' || !fixedRoute)) return [];
     const routes = row.routes ? JSON.parse(row.routes) : [fixedRoute];
+    if (row.routes && row.state === 'queued') {
+      const history = histories.get(row.id);
+      if (!history?.declared || routes.some((route) =>
+        !history.declared.includes(route) || history.withdrawn.includes(route))) return [];
+    }
     const eligible = routes.filter((resource) => {
       const extra = row.resources.filter((item) => item !== resource);
       return !held.some((other) => conflicts(extra, other.resources))
@@ -141,9 +202,16 @@ function openStore(commonDir) {
 }
 
 // Runs once per store version; every Coordinator command used to repeat it.
-const storeVersion = 7;
+const storeVersion = 8;
 
 function migrate(db) {
+  if (db.prepare('PRAGMA user_version').get().user_version < 7) migrateToV7(db);
+  // Schema 8 only adds an index; tables, views and rows stay as schema 7 left them.
+  db.exec(`CREATE INDEX IF NOT EXISTS coordinator_audit_request_event ON coordinator_audit (request_id, event);
+    PRAGMA user_version = ${storeVersion}`);
+}
+
+function migrateToV7(db) {
   if (db.prepare('PRAGMA user_version').get().user_version < 5) migrateToV5(db);
   if (db.prepare('PRAGMA user_version').get().user_version < 6) {
     db.exec(`ALTER TABLE coordinator_grants_v5 RENAME TO coordinator_grants_v6;
@@ -166,8 +234,7 @@ function migrate(db) {
     DROP VIEW requests;
     CREATE VIEW requests AS SELECT * FROM coordinator_grants_v6;
     DROP VIEW coordinator_requests;
-    CREATE VIEW coordinator_requests AS SELECT * FROM coordinator_grants_v6;
-    PRAGMA user_version = ${storeVersion}`);
+    CREATE VIEW coordinator_requests AS SELECT * FROM coordinator_grants_v6;`);
 }
 
 function migrateToV5(db) {
@@ -498,7 +565,8 @@ export async function coordinate(args, { loadPolicy } = {}) {
     'authorize-release': [2], 'release-check': [4], 'authorize-critical-test': [3],
     'request-hotfix-priority': [4], 'authorize-odoo-borrow': [2],
     'settle-odoo-borrow': [3], 'fail-odoo-borrow': [3],
-    'request-routed': [2], 'approve-routed-priority': [3], 'verify-routed-result': [4], 'requeue-routed': [4] };
+    'request-routed': [2], 'approve-routed-priority': [3], 'verify-routed-result': [4], 'requeue-routed': [4],
+    'withdraw-routed-route': [2], 'set-routed-availability': [2] };
   if (command !== 'request' && !Object.hasOwn(counts, command)) {
     throw new Error(`Usage: coordinator request|${Object.keys(counts).join('|')}`);
   }
@@ -507,7 +575,8 @@ export async function coordinate(args, { loadPolicy } = {}) {
     : ['authority-init', 'policy-sync', 'quarantine', 'withdraw', 'claim', 'release', 'cancel',
       'check-held', 'authorize-hotfix', 'checkpoint-hotfix', 'authorize-release', 'release-check',
       'authorize-critical-test', 'authorize-odoo-borrow', 'settle-odoo-borrow', 'fail-odoo-borrow',
-      'approve-routed-priority', 'verify-routed-result', 'requeue-routed'].includes(command) ? 1 : 0;
+      'approve-routed-priority', 'verify-routed-result', 'requeue-routed', 'withdraw-routed-route',
+      'set-routed-availability'].includes(command) ? 1 : 0;
   const secrets = secretCount ? await readCapabilities(secretCount) : [];
   const [capability, nextCapability] = secrets;
   let owner;
@@ -543,7 +612,14 @@ export async function coordinate(args, { loadPolicy } = {}) {
             r.candidate AS routed_candidate, r.routes, r.dependencies, r.approved, r.verified_digest
           FROM coordinator_grants_v7 g LEFT JOIN coordinator_odoo_borrows b ON b.request_id = g.id
           LEFT JOIN coordinator_routed_jobs r ON r.id = g.id ORDER BY sequence`).all();
-        const planned = rows.some((row) => row.state === 'queued' && row.routes) ? routingPlan(db) : null;
+        const histories = routeHistory(db, rows.filter((row) => row.routes && ['queued', 'held'].includes(row.state))
+          .map((row) => ({ id: row.id, candidate: row.routed_candidate })));
+        const planned = rows.some((row) => row.state === 'queued' && row.routes) ? routingPlan(db, histories) : null;
+        const routeFields = (id) => {
+          const { declared, withdrawn = [] } = histories.get(id) ?? {};
+          return { ...(declared ? { declared_routes: declared } : {}),
+            ...(withdrawn.length ? { withdrawn_routes: withdrawn } : {}) };
+        };
         const quarantined = new Set(db.prepare('SELECT request_id FROM coordinator_quarantine').all().map((row) => row.request_id));
         const authority = db.prepare('SELECT epoch FROM coordinator_authority WHERE singleton = 1').get();
         const policy = db.prepare('SELECT fixtures FROM coordinator_policy WHERE singleton = 1').get();
@@ -558,7 +634,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
             ({ ...row, state: quarantined.has(row.id) ? 'quarantined' : row.id === suspended ? 'suspended' : row.state,
             resources: JSON.parse(row.resources), age_seconds: age(row),
             ...(yield_by ? { yield_by } : {}),
-            ...(routes ? { routing: { candidate: routed_candidate, routes: JSON.parse(routes),
+            ...(routes ? { routing: { candidate: routed_candidate, routes: JSON.parse(routes), ...routeFields(row.id),
               depends_on: JSON.parse(dependencies), approved_critical: Boolean(approved), verified: Boolean(verified_digest),
               offered_resource: resourceForSlot.get(planned?.assignments.get(row.id)),
               waiting_for: planned?.waiting.get(row.id) } } : {}),
@@ -623,11 +699,13 @@ export async function coordinate(args, { loadPolicy } = {}) {
           .run(id, hash(capability), owner, JSON.stringify(newResources), 'queued', now());
         if (routed) {
           const exists = db.prepare('SELECT 1 FROM coordinator_routed_jobs WHERE id = ?');
-          if (routed.dependsOn.some((id) => !exists.get(id))) throw new Error('Unknown routed prerequisite.');
+          const { declared, available } = routed;
+          if (declared.dependsOn.some((id) => !exists.get(id))) throw new Error('Unknown routed prerequisite.');
           db.prepare('INSERT INTO coordinator_routed_jobs (id, candidate, routes, dependencies) VALUES (?, ?, ?, ?)')
-            .run(id, routed.candidate, JSON.stringify(routed.routes), JSON.stringify(routed.dependsOn));
-          refuseCredentialInAudit(db, routed.candidate);
-          audit(db, 'request-routed', id, routed);
+            .run(id, declared.candidate, JSON.stringify(available), JSON.stringify(declared.dependsOn));
+          refuseCredentialInAudit(db, declared.candidate);
+          audit(db, 'request-routed', id, declared);
+          audit(db, 'route-admission-digest', id, { sha256: hash(JSON.stringify(declared)).toString('hex') });
         }
         if (newResources.includes(criticalOdoo)) {
           const due = new Date(Date.now() + borrowYieldMs).toISOString();
@@ -793,7 +871,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
           if (job.state !== 'held' || db.prepare('SELECT 1 FROM coordinator_quarantine WHERE request_id = ?').get(id)) {
             throw new Error('Requeue requires a current held routed grant.');
           }
-          const { dependsOn } = routedRequest(JSON.stringify({
+          const { declared: { dependsOn } } = routedRequest(JSON.stringify({
             candidate: job.candidate, routes: JSON.parse(job.routes), dependsOn: JSON.parse(proof),
           }));
           const dependency = db.prepare(`WITH RECURSIVE prerequisites(id) AS (
@@ -825,7 +903,48 @@ export async function coordinate(args, { loadPolicy } = {}) {
         return { state: 'verified' };
       }
       const row = authenticate(db, values[0], capability);
-      const routedJob = db.prepare('SELECT candidate FROM coordinator_routed_jobs WHERE id = ?').get(row.id);
+      const routedJob = db.prepare('SELECT candidate, routes FROM coordinator_routed_jobs WHERE id = ?').get(row.id);
+      if (command === 'withdraw-routed-route') {
+        if (!routedJob || row.state !== 'queued') throw new Error('Route withdrawal requires a queued routed ticket.');
+        const resource = values[1];
+        const current = JSON.parse(routedJob.routes);
+        const { declared, withdrawn } = routeHistory(db, [{ id: row.id, candidate: routedJob.candidate }]).get(row.id);
+        // A repeat writes nothing.
+        if (withdrawn.includes(resource)) return { state: 'queued', routes: current };
+        // With incomplete history, removing a listed route cannot expand access.
+        if (!current.includes(resource) && !declared?.includes(resource)) {
+          throw new Error('Route withdrawal requires a listed routine route.');
+        }
+        const routes = current.filter((route) => route !== resource);
+        db.prepare('UPDATE coordinator_routed_jobs SET routes = ? WHERE id = ?').run(JSON.stringify(routes), row.id);
+        audit(db, command, row.id, { resource, routes });
+        return { state: 'queued', routes };
+      }
+      if (command === 'set-routed-availability') {
+        if (!routedJob || row.state !== 'queued') throw new Error('Route availability requires a queued routed ticket.');
+        const { declared: admitted, withdrawn, damaged } = routeHistory(db, [{ id: row.id, candidate: routedJob.candidate }]).get(row.id);
+        if (!admitted) throw new Error('Admitted routes are not recorded for this ticket.');
+        let requested;
+        try { requested = JSON.parse(values[1]); } catch { /* refused below */ }
+        if (!Array.isArray(requested) || new Set(requested).size !== requested.length
+            || requested.some((route) => !admitted.includes(route))) {
+          throw new Error('Route availability requires a distinct subset of the admitted routes.');
+        }
+        if (withdrawn.some((resource) => requested.includes(resource))) {
+          throw new Error('A withdrawn route cannot be restored.');
+        }
+        // Which route was withdrawn is unknown, so only removals are safe.
+        const current = JSON.parse(routedJob.routes);
+        if (damaged && requested.some((route) => !current.includes(route))) {
+          throw new Error('Withdrawal evidence is damaged. No route can be restored to this ticket.');
+        }
+        const routes = admitted.filter((route) => requested.includes(route));
+        if (JSON.stringify(routes) !== routedJob.routes) {
+          db.prepare('UPDATE coordinator_routed_jobs SET routes = ? WHERE id = ?').run(JSON.stringify(routes), row.id);
+          audit(db, command, row.id, { routes });
+        }
+        return { state: 'queued', routes };
+      }
       const resources = JSON.parse(row.resources);
       const isBorrow = resources.includes(borrowedOdoo);
       const borrowed = isBorrow ? db.prepare('SELECT clone_ref, yield_by FROM coordinator_odoo_borrows WHERE request_id = ?').get(row.id) : null;

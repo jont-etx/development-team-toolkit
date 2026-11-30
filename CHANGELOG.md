@@ -3,6 +3,10 @@
 Releases are tagged `vX.Y.Z`. `node scripts/release.mjs <version>` adds the next entry from the commits since the
 last tag.
 
+## 0.17.0 - 2026-11-30
+
+- Add reversible route availability, route admission validation, and indexed Coordinator audit lookup.
+
 ## 0.16.0 - 2026-11-30
 
 - feat(evals): Capture judged deliverables from isolated copies

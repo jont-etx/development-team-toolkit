@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -228,4 +228,126 @@ test('routed MCP requests store credentials and bind the candidate at launch', a
   assert.equal((await call('check-held', { id: ticket.id, resource, candidate })).structuredContent.result.generation, held.generation);
   assert.equal((await call('release', { id: ticket.id })).isError, true);
   assert.equal((await call('release', { id: ticket.id, generation: held.generation })).structuredContent.result.state, 'released');
+});
+
+test('MCP admits a routed ticket with initial availability and rejects invalid sets', async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), 'toolkit-initial-mcp-')));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  assert.equal(spawnSync('git', ['init', '-q', project]).status, 0);
+  const mcp = connect(plugin);
+  t.after(mcp.close);
+  const call = async (operation, payload) => (await mcp.rpc('tools/call',
+    { name: 'coordinator_call', arguments: { operation, payload, project } })).result;
+  const pop = 'resource:pop-odoo-slot-1';
+  const windows = 'resource:local-odoo-isolated';
+  const listed = (await mcp.rpc('tools/list', {})).result.tools[0];
+  assert.match(listed.description, /optional available_routes/);
+  const base = { owner: 'runner', candidate: 'a'.repeat(40), routes: [pop, windows] };
+  const admitted = await call('request-routed', { ...base, available_routes: [] });
+  assert.equal(admitted.isError, undefined, admitted.content[0].text);
+  const ticket = admitted.structuredContent.result;
+  assert.equal(ticket.capability, undefined);
+  assert.equal(ticket.credential, 'stored locally');
+  const routing = async () => (await call('status', {})).structuredContent.result.requests
+    .find(({ id }) => id === ticket.id).routing;
+  assert.deepEqual((await routing()).routes, []);
+  assert.deepEqual((await routing()).declared_routes, [pop, windows]);
+  assert.deepEqual((await call('claim', { id: ticket.id })).structuredContent.result,
+    { state: 'queued', reason: 'no-eligible-route' });
+
+  const credentials = join(project, '.git', 'development-team-credentials');
+  const files = await readdir(credentials);
+  const count = async () => (await call('status', {})).structuredContent.result.requests.length;
+  const requests = await count();
+  for (const value of [null, pop, [pop, pop], ['resource:pop-odoo-slot-2']]) {
+    const result = await call('request-routed', { ...base, available_routes: value });
+    assert.equal(result.isError, true, JSON.stringify(value));
+    assert.match(result.content[0].text, /distinct subset of the declared routes/);
+  }
+  assert.match((await call('request-routed', { ...base, availableRoutes: [] })).content[0].text,
+    /Invalid Coordinator payload fields/);
+  assert.equal(await count(), requests);
+  assert.deepEqual(await readdir(credentials), files);
+
+  await call('set-routed-availability', { id: ticket.id, routes: [windows, pop] });
+  assert.deepEqual((await routing()).routes, [pop, windows]);
+  await call('set-routed-availability', { id: ticket.id, routes: [pop] });
+  await call('withdraw-routed-route', { id: ticket.id, resource: windows });
+  assert.deepEqual((await routing()).withdrawn_routes, [windows]);
+  assert.equal((await call('claim', { id: ticket.id })).structuredContent.result.resource, pop);
+});
+
+test('MCP withdraws a queued route with the stored credential and keeps refusals', async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), 'toolkit-withdraw-mcp-')));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  assert.equal(spawnSync('git', ['init', '-q', project]).status, 0);
+  const mcp = connect(plugin);
+  t.after(mcp.close);
+  const call = async (operation, payload) => (await mcp.rpc('tools/call',
+    { name: 'coordinator_call', arguments: { operation, payload, project } })).result;
+  const refused = async (payload, message) => {
+    const result = await call('withdraw-routed-route', payload);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, message);
+  };
+  const pop = 'resource:pop-odoo-slot-1';
+  const windows = 'resource:local-odoo-isolated';
+  const listed = (await mcp.rpc('tools/list', {})).result.tools[0];
+  assert.ok(listed.inputSchema.properties.operation.enum.includes('withdraw-routed-route'));
+  const ticket = (await call('request-routed',
+    { owner: 'runner', candidate: 'a'.repeat(40), routes: [pop, windows] })).structuredContent.result;
+  const stored = join(project, '.git', 'development-team-credentials', ticket.id);
+  const capability = (await readFile(stored, 'utf8')).trim();
+  await refused({ id: ticket.id, resource: windows, capability: '0'.repeat(64) }, /Invalid request credentials/);
+  await refused({ id: ticket.id }, /Invalid Coordinator payload fields/);
+  const withdrawn = await call('withdraw-routed-route', { id: ticket.id, resource: windows });
+  assert.deepEqual(withdrawn.structuredContent?.result, { state: 'queued', routes: [pop] }, withdrawn.content[0].text);
+  assert.ok(!JSON.stringify(withdrawn).includes(capability));
+  assert.equal(existsSync(stored), true);
+  assert.equal((await call('claim', { id: ticket.id })).structuredContent.result.resource, pop);
+  await refused({ id: ticket.id, resource: pop }, /queued routed ticket/);
+  const fixed = (await call('request', { owner: 'fixed', resources: [pop] })).structuredContent.result;
+  await refused({ id: fixed.id, resource: pop }, /queued routed ticket/);
+});
+
+test('MCP sets queued route availability with the stored credential and keeps refusals', async (t) => {
+  const project = await realpath(await mkdtemp(join(tmpdir(), 'toolkit-availability-mcp-')));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  assert.equal(spawnSync('git', ['init', '-q', project]).status, 0);
+  const mcp = connect(plugin);
+  t.after(mcp.close);
+  const call = async (operation, payload) => (await mcp.rpc('tools/call',
+    { name: 'coordinator_call', arguments: { operation, payload, project } })).result;
+  const refused = async (payload, message) => {
+    const result = await call('set-routed-availability', payload);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, message);
+  };
+  const pop = 'resource:pop-odoo-slot-1';
+  const windows = 'resource:local-odoo-isolated';
+  const listed = (await mcp.rpc('tools/list', {})).result.tools[0];
+  assert.ok(listed.inputSchema.properties.operation.enum.includes('set-routed-availability'));
+  assert.match(listed.description, /set-routed-availability takes id and routes/);
+  assert.match(listed.description, /permanently removing one route from a queued routed ticket/);
+  assert.match(listed.description, /restore any declared route that has not been withdrawn/);
+  assert.match(listed.description, /a list naming a withdrawn route is refused/);
+  assert.match(listed.description, /damaged withdrawal evidence, no route can be restored/);
+  assert.match(listed.description, /status reports queued and held routed tickets/);
+  const ticket = (await call('request-routed',
+    { owner: 'runner', candidate: 'a'.repeat(40), routes: [pop, windows] })).structuredContent.result;
+  const stored = join(project, '.git', 'development-team-credentials', ticket.id);
+  const capability = (await readFile(stored, 'utf8')).trim();
+  await refused({ id: ticket.id, routes: [pop], capability: '0'.repeat(64) }, /Invalid request credentials/);
+  await refused({ id: ticket.id }, /Invalid Coordinator payload fields/);
+  await refused({ id: ticket.id, routes: pop }, /needs a route list/);
+  await refused({ id: ticket.id, routes: ['resource:staging'] }, /subset of the admitted routes/);
+  for (const routes of [[windows], [], [windows, pop]]) {
+    const changed = await call('set-routed-availability', { id: ticket.id, routes });
+    assert.deepEqual(changed.structuredContent?.result,
+      { state: 'queued', routes: [pop, windows].filter((route) => routes.includes(route)) }, changed.content[0].text);
+    assert.ok(!JSON.stringify(changed).includes(capability));
+    assert.equal(existsSync(stored), true);
+  }
+  assert.equal((await call('claim', { id: ticket.id })).structuredContent.result.resource, pop);
+  await refused({ id: ticket.id, routes: [windows] }, /queued routed ticket/);
 });

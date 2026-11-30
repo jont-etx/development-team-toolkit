@@ -14,8 +14,10 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const fields = {
   status: [[], []],
   request: [['owner', 'resources'], []],
-  'request-routed': [['owner', 'candidate', 'routes'], ['depends_on']],
+  'request-routed': [['owner', 'candidate', 'routes'], ['depends_on', 'available_routes']],
   claim: [['id'], ['capability', 'resource']],
+  'withdraw-routed-route': [['id', 'resource'], ['capability']],
+  'set-routed-availability': [['id', 'routes'], ['capability']],
   cancel: [['id'], ['capability']],
   release: [['id'], ['capability', 'cleanup_evidence', 'generation']],
   'fail-odoo-borrow': [['id', 'generation', 'reason'], ['capability']],
@@ -30,8 +32,12 @@ const tool = {
     'Use the Development Team Toolkit queue for the project Git checkout.',
     'Pass project as the absolute path of the checkout you are working in.',
     'status takes {}. request takes owner and resources (strings such as file:src/app or resource:browser-qa) and returns an id; its private credential stays in local Git state, never in this result.',
-    'request-routed takes owner, exact candidate, eligible routine routes and optional depends_on request IDs.',
+    'request-routed takes owner, exact candidate, eligible routine routes, optional depends_on request IDs and optional available_routes.',
+    'available_routes is a distinct subset of routes (or [] for none) that is ready at admission; only those can be offered. Omit it to make every route available. set-routed-availability can later restore any declared route that has not been withdrawn.',
+    'status reports queued and held routed tickets\' declared_routes and any withdrawn_routes, alongside current routes.',
     'claim can name a specific route the runner has verified. A routed claim returns its selected resource.',
+    'withdraw-routed-route takes id and resource, permanently removing one route from a queued routed ticket, even if it is currently unavailable.',
+    'set-routed-availability takes id and routes, replacing a queued routed ticket\'s available routes with any subset (or none) of its admitted routes that have not been withdrawn; a list naming a withdrawn route is refused. If the ticket has damaged withdrawal evidence, no route can be restored.',
     'claim, release and cancel take that id. release can also take cleanup_evidence, a project-relative evidence file.',
     'check-held takes id and resource, with candidate required for an authorized hotfix.',
     'A borrowed Odoo grant exposes yield_by through check-held. Stop and verify the owned clone before supervisor settlement. fail-odoo-borrow quarantines an exact generation if cleanup fails.',
@@ -80,7 +86,7 @@ function credentialFile(project, id) {
 }
 
 async function withStoredCredential(project, operation, payload) {
-  if (!['claim', 'cancel', 'release', 'check-held', 'release-check', 'request-hotfix-priority', 'fail-odoo-borrow'].includes(operation)
+  if (!['claim', 'withdraw-routed-route', 'set-routed-availability', 'cancel', 'release','check-held', 'release-check', 'request-hotfix-priority', 'fail-odoo-borrow'].includes(operation)
       || !payload || typeof payload !== 'object' || payload.capability !== undefined) return payload;
   if (!uuid.test(payload.id ?? '')) throw new Error('Invalid request ID.');
   try {
@@ -110,11 +116,11 @@ function commandFor(project, operation, payload) {
     return { args: [...args, owner, ...resources], input: '' };
   }
   if (operation === 'request-routed') {
-    const { owner, candidate, routes, depends_on: dependsOn } = payload;
+    const { owner, candidate, routes, depends_on: dependsOn, available_routes: availableRoutes } = payload;
     if (typeof owner !== 'string' || typeof candidate !== 'string' || !Array.isArray(routes)) {
       throw new Error('Routed request needs an owner, exact candidate and route list.');
     }
-    return { args: [...args, owner, JSON.stringify({ candidate, routes, dependsOn })], input: '' };
+    return { args: [...args, owner, JSON.stringify({ candidate, routes, dependsOn, availableRoutes })], input: '' };
   }
   if (operation === 'status') return { args, input: '' };
   const { id, capability, cleanup_evidence: evidence, generation, resource, candidate, mode } = payload;
@@ -127,6 +133,14 @@ function commandFor(project, operation, payload) {
   if (operation === 'claim' && resource !== undefined) {
     if (typeof resource !== 'string') throw new Error('Invalid claim resource.');
     args.push(resource);
+  }
+  if (operation === 'withdraw-routed-route') {
+    if (typeof resource !== 'string') throw new Error('Invalid route resource.');
+    args.push(resource);
+  }
+  if (operation === 'set-routed-availability') {
+    if (!Array.isArray(payload.routes)) throw new Error('Route availability needs a route list.');
+    args.push(JSON.stringify(payload.routes));
   }
   if (operation === 'fail-odoo-borrow') {
     if (!Number.isSafeInteger(generation) || typeof payload.reason !== 'string') throw new Error('Borrow failure needs a generation and reason.');
