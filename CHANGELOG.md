@@ -3,6 +3,16 @@
 Releases are tagged `vX.Y.Z`. `node scripts/release.mjs <version>` adds the next entry from the commits since the
 last tag.
 
+## 0.16.0 - 2026-11-30
+
+- feat(evals): Capture judged deliverables from isolated copies
+- feat(coordinator): lend idle Critical Odoo capacity safely
+- test: define cross-host routing and dependency priority
+- feat(coordinator): plan eligible routes and prerequisite order
+- test: exercise routed claims through coordinator CLI
+- feat(coordinator): route queued local test grants across eligible slots
+- fix(coordinator): fence all legacy views from routed grants
+
 ## 0.15.0 - 2026-11-24
 
 - Add two routine isolated Odoo test slots and one supervisor-authorized Critical slot.
