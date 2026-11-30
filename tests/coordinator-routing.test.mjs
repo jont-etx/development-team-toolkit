@@ -58,3 +58,19 @@ test('overlapping full preferences can fill all five slots and never assign one 
   assert.deepEqual([...result.assignments.values()], slots);
   assert.equal(result.waiting.get('5'), 'capacity');
 });
+test('a flexible job can take its alternate so a constrained job can use the preferred slot', () => {
+  const jobs = [job('flexible', 1, ['pop', 'windows']), job('pop-only', 2, ['pop'])];
+  assert.deepEqual([...planRoutes(jobs, ['pop', 'windows']).assignments],
+    [['flexible', 'windows'], ['pop-only', 'pop']]);
+});
+
+test('transitive Critical priority stops when a hard prerequisite failure makes the chain ineligible', () => {
+  const jobs = [job('critical', 1, ['windows'], { approvedCritical: true, dependsOn: ['middle'] }),
+    job('ordinary', 2, ['windows']), job('middle', 3, ['windows'], { dependsOn: ['root'] }),
+    job('root', 4, ['windows'])];
+  assert.deepEqual([...planRoutes(jobs, ['windows']).assignments], [['root', 'windows']]);
+  jobs[2].dependsOn.push('missing');
+  const blocked = planRoutes(jobs, ['windows']);
+  assert.deepEqual([...blocked.assignments], [['ordinary', 'windows']]);
+  assert.equal(blocked.waiting.get('critical'), 'prerequisite-missing');
+});
