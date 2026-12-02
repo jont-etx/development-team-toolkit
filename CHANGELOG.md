@@ -3,6 +3,11 @@
 Releases are tagged `vX.Y.Z`. `node scripts/release.mjs <version>` adds the next entry from the commits since the
 last tag.
 
+## 0.17.1 - 2026-12-02
+
+- test(evals): Pick the scope row regardless of ledger file order
+- feat(evals): Keep each reviewer's answer in its ledger row
+
 ## 0.17.0 - 2026-11-30
 
 - Add reversible route availability, route admission validation, and indexed Coordinator audit lookup.
