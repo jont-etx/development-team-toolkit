@@ -80,6 +80,8 @@ if (input.includes('Review the uncommitted change')) {
   const reviewer = ok(project, 'eval', 'run', spec, '--role', 'qa-code', '--task', seeded.task);
   assert.deepEqual(reviewer.summary['qa-code']['good@v2'].seeded, { passed: 1, runs: 1 });
   assert.deepEqual(reviewer.summary['qa-code']['lazy@v1'].seeded, { passed: 0, runs: 1 });
+  const reviews = await readRows(join(project, '.development-team', 'evals'), 'ledger');
+  assert.match(reviews.find((row) => row.contender === 'lazy' && row.kind === 'seeded').answer, /Looks fine to me/);
   // Each run wrote its own file, so nightly pull requests never edit the same file.
   const evalsDir = join(project, '.development-team', 'evals');
   assert.equal((await readdir(join(evalsDir, 'ledger'))).length, 2);

@@ -206,7 +206,8 @@ export async function evalRun(project, dir, specFile, { role, split = 'train', k
           if (agent.code === null) row.agentError = agent.error ?? 'the agent did not start';
           if (task.kind === 'seeded') {
             const found = scoreSeeded(task, agent.output);
-            Object.assign(row, found, { passed: found.caught });
+            // Keep the review itself, so a miss can be checked by reading what the reviewer actually said.
+            Object.assign(row, found, { passed: found.caught, answer: String(agent.output ?? '').slice(-8000) });
           } else {
             let failedCheck = null;
             for (const check of task.checks) {
