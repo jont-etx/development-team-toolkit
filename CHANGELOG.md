@@ -3,6 +3,10 @@
 Releases are tagged `vX.Y.Z`. `node scripts/release.mjs <version>` adds the next entry from the commits since the
 last tag.
 
+## 0.18.0 - 2026-12-07
+
+- feat: draft compact handoffs and pinned evidence verification
+
 ## 0.17.1 - 2026-12-02
 
 - test(evals): Pick the scope row regardless of ledger file order
