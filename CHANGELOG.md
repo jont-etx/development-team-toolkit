@@ -3,6 +3,10 @@
 Releases are tagged `vX.Y.Z`. `node scripts/release.mjs <version>` adds the next entry from the commits since the
 last tag.
 
+## 0.18.1 - 2026-12-07
+
+- docs: default routine specialist dispatch to compact handoffs
+
 ## 0.18.0 - 2026-12-07
 
 - feat: draft compact handoffs and pinned evidence verification
