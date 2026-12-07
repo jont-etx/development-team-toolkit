@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -31,6 +32,79 @@ function run(cwd, args, failure) {
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout);
 }
+
+test('compact handoffs preserve scope and gates and link to the checked evidence', async (t) => {
+  const root = await fixture(t);
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git('init');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'fixture');
+  const revision = git('rev-parse', 'HEAD');
+  const source = `# M7 - Verify pinned evidence
+
+## Decision
+D-1: verify evidence
+
+## Base revision
+${revision}
+
+## Owned files
+- src/app.js
+
+## Acceptance checks
+- Check the frozen output
+
+## Next owner
+qa-code
+
+## Evidence
+Long evidence lives here.
+
+## Release boundary
+No release approval.
+`;
+  await writeFile(join(root, 'handoff.md'), source);
+  const result = run(root, ['handoff', 'check', 'handoff.md', '--format', 'compact']);
+  assert.match(result.packet, /## Release boundary\nNo release approval\./);
+  assert.match(result.packet, /Full checked handoff: handoff\.md/);
+  assert.doesNotMatch(result.packet, /Long evidence/);
+  await writeFile(join(root, 'compact.md'), result.packet);
+  assert.equal(run(root, ['handoff', 'check', 'compact.md']).ok, true);
+  await writeFile(join(root, 'handoff.md'), source.replace('qa-code', 'unknown-role'));
+  const rejected = spawnSync(process.execPath, [cli, 'handoff', 'check', 'handoff.md', '--format', 'compact'], { cwd: root, encoding: 'utf8' });
+  assert.equal(rejected.status, 1);
+  assert.equal(JSON.parse(rejected.stdout).packet, undefined);
+});
+
+test('pinned evidence copies committed bytes and refuses bad pins and overwrite', async (t) => {
+  const root = await fixture(t);
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const bytes = Buffer.from([0, 3, 255, 13, 10]);
+  await writeFile(join(root, 'artifact.bin'), bytes);
+  git('init');
+  git('add', 'artifact.bin');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'fixture');
+  const revision = git('rev-parse', 'HEAD');
+  const blob = git('rev-parse', 'HEAD:artifact.bin');
+  await writeFile(join(root, 'artifact.bin'), 'changed working copy');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const args = ['handoff', 'evidence', revision, 'artifact.bin', sha256];
+  assert.deepEqual(run(root, args), { revision, path: 'artifact.bin', sha256, bytes: bytes.length });
+  assert.equal(run(root, [...args, '--copy', 'copy.bin']).copy, 'copy.bin');
+  assert.deepEqual(await readFile(join(root, 'copy.bin')), bytes);
+  run(root, [...args, '--copy', 'copy.bin'], /EEXIST/);
+  run(root, ['handoff', 'evidence', revision, 'artifact.bin', '0'.repeat(64), '--copy', 'bad.bin'], /SHA-256 mismatch/);
+  assert.equal(existsSync(join(root, 'bad.bin')), false);
+  run(root, ['handoff', 'evidence', blob, 'artifact.bin', sha256], /must identify a commit/);
+  run(root, ['handoff', 'evidence', revision, '../artifact.bin', sha256], /repository-relative/);
+});
 
 test('clean project uses local config and wiki-sourced native agent profiles', async (t) => {
   const root = await fixture(t);

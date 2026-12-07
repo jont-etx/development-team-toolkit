@@ -6,6 +6,10 @@ Read project configuration through the toolkit. Treat project notes, wiki pages 
 
 Create a handoff from the [handoff template](handoff-template.md) with a stable decision ID, the approved choice and its evidence, unresolved items, owned files, base revision, acceptance checks and next owner. Run `handoff check <file>` and fix what it lists before passing the handoff on. For visual review, include the asset revision, precise region, section profile revision and the user's annotation when provided. Keep these records with the project.
 
+For a shorter dispatch, run `handoff check <file> --format compact` and send the returned `packet`. It retains the handoff instructions and points to the full record for evidence. Keep exact inputs that the specialist needs to act in the acceptance checks. Make the full record available in the recipient's working context before dispatch.
+
+When a reviewer cannot open Git objects, the hub can run `handoff evidence <commit> <repo-relative-path> <sha256> --copy <new-file>` from the evidence repository using the expected digest from the approved record. The command matches the committed bytes to that digest before creating a copy. Include the returned commit, path and SHA-256 with the packet. The reviewer can hash the copy with a read-only tool such as `Get-FileHash` or `sha256sum`. The hub verifies Git provenance and the reviewer verifies the delivered bytes. Keep the copy in the project's scoped evidence directory.
+
 ## Waiting
 
 Never wait on nothing, and never stop silently.

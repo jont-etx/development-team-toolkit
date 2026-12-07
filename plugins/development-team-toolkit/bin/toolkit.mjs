@@ -482,7 +482,7 @@ async function installCodexHooks(config) {
 }
 
 // Checks a handoff written from toolkit-wiki/handoff-template.md: required sections, a real base commit, owned files, checks.
-async function handoffCheck(file, config) {
+async function handoffCheck(file, config, compact = false) {
   const text = cleanLines(await readFile(resolve(file), 'utf8')).replace(/<!--[\s\S]*?-->/g, '');
   const sections = {};
   for (const [, heading, body] of text.matchAll(/^## +(.+)\n([\s\S]*?)(?=^## |(?![\s\S]))/gm)) {
@@ -539,14 +539,48 @@ async function handoffCheck(file, config) {
     problems.push('This handoff is a release: add "release reviewer: go <evidence>" under Gates from the Release Reviewer.');
   }
   if (problems.length) process.exitCode = 1;
-  return { file, ok: !problems.length, problems, warnings };
+  const result = { file, ok: !problems.length, problems, warnings };
+  if (compact && result.ok) {
+    // Project-specific headings may carry their own scope or approval rules.
+    const brief = text.replace(/^## +Evidence[^\S\n]*\n[\s\S]*?(?=^## |(?![\s\S]))/gim, '').trimEnd();
+    result.packet = `${brief}\n\n## Evidence\nFull checked handoff: ${file}\n`;
+  }
+  return result;
+}
+
+async function handoffEvidence(revision, path, checksum, copy) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(revision) || !/^[a-f0-9]{64}$/i.test(checksum)) {
+    throw new Error('Evidence requires a full Git commit ID and an expected SHA-256.');
+  }
+  if (/[\\:\x00-\x1f]/.test(path) || path.split('/').some((part) => !part || part === '.' || part === '..')) {
+    throw new Error('Evidence requires a repository-relative Git path with forward slashes.');
+  }
+  const git = (command) => execFileSync('git', ['--no-replace-objects', ...command], {
+    cwd: project, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024,
+  });
+  // A blob or tag ID must not masquerade as the recorded candidate commit.
+  if (git(['cat-file', '-t', revision]).toString().trim() !== 'commit') {
+    throw new Error('Evidence revision must identify a commit.');
+  }
+  const bytes = git(['cat-file', 'blob', `${revision}:${path}`]);
+  const sha256 = hash(bytes);
+  if (sha256 !== checksum.toLowerCase()) throw new Error('Pinned evidence SHA-256 mismatch.');
+  if (copy) await writeFile(resolve(copy), bytes, { flag: 'wx' });
+  return { revision, path, sha256, bytes: bytes.length, ...(copy ? { copy } : {}) };
 }
 
 async function main([command, ...args]) {
   if (command === 'handoff') {
-    if (args[0] !== 'check' || args.length !== 2) throw new Error('Usage: handoff check <handoff.md>');
-    const store = await settingsStore();
-    return handoffCheck(args[1], (await exists(store.file)) ? validateProject(await readJson(store.file)) : undefined);
+    const [action, first, second, third, flag, destination] = args;
+    const compact = args.length === 4 && second === '--format' && third === 'compact';
+    if (action === 'check' && (args.length === 2 || compact)) {
+      const store = await settingsStore();
+      return handoffCheck(first, (await exists(store.file)) ? validateProject(await readJson(store.file)) : undefined, compact);
+    }
+    if (action === 'evidence' && (args.length === 4 || (args.length === 6 && flag === '--copy' && destination))) {
+      return handoffEvidence(first, second, third, destination);
+    }
+    throw new Error('Usage: handoff check <handoff.md> [--format compact] | handoff evidence <commit> <path> <sha256> [--copy <file>]');
   }
   if (command === 'doctor' && !args.length) return doctor();
   if (command === 'update-installs') {
