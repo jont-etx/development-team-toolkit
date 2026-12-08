@@ -120,9 +120,12 @@ function effectiveRoles(config) {
   const policy = config?.rolePolicy ?? {};
   const strings = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string' && item && item.length < 300);
   if (typeof overrides !== 'object' || Array.isArray(overrides) || typeof policy !== 'object' || Array.isArray(policy)
-      || Object.keys(policy).some((key) => key !== 'linkedWorktreeOnly')
-      || (policy.linkedWorktreeOnly !== undefined && typeof policy.linkedWorktreeOnly !== 'boolean')) {
-    throw new Error('Project roles settings map a role id to its overrides; rolePolicy accepts linkedWorktreeOnly.');
+      || Object.keys(policy).some((key) => !['linkedWorktreeOnly', 'heldPaths'].includes(key))
+      || (policy.linkedWorktreeOnly !== undefined && typeof policy.linkedWorktreeOnly !== 'boolean')
+      || (policy.heldPaths !== undefined && (!policy.heldPaths || typeof policy.heldPaths !== 'object' || Array.isArray(policy.heldPaths)
+        || Object.entries(policy.heldPaths).some(([resource, globs]) => !/^resource:[a-z0-9][a-z0-9._-]{0,127}$/.test(resource)
+          || !strings(globs) || !globs.length)))) {
+    throw new Error('Project roles settings map a role id to its overrides; rolePolicy accepts linkedWorktreeOnly and heldPaths ({"resource:<name>": ["<glob>", ...]}).');
   }
   for (const [id, fields] of Object.entries(overrides)) {
     const role = catalog.roles.find((item) => item.id === id);
@@ -374,7 +377,9 @@ function rolePolicy(config) {
   for (const role of effectiveRoles(config)) {
     roles[`toolkit-${role.id}`] = { access: role.access, shell: role.shell, writeScope: role.writeScope ?? [], readTools: role.readTools ?? [] };
   }
-  return { schemaVersion: 1, revision: catalog.revision, linkedWorktreeOnly: config?.rolePolicy?.linkedWorktreeOnly === true, roles };
+  const heldPaths = config?.rolePolicy?.heldPaths;
+  return { schemaVersion: 1, revision: catalog.revision, linkedWorktreeOnly: config?.rolePolicy?.linkedWorktreeOnly === true,
+    ...(heldPaths ? { heldPaths } : {}), roles };
 }
 
 // Checks a project's whole setup and says how to fix each problem. Read-only.

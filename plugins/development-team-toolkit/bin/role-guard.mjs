@@ -2,6 +2,8 @@
 // Claude Code and Codex send the subagent's role as `agent_type`; the parent session has none and is
 // never blocked. Rules come from the project's role policy, written by sync-claude / sync-codex into
 // Git's common directory (development-team-role-policy.json), so every linked worktree shares them.
+// Held paths apply to every session, parent included: while another request holds a listed Coordinator resource,
+// file-write tools may not change its paths in the primary checkout. Shell writes are outside this hook's reach.
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -101,7 +103,31 @@ export function targets(toolInput, cwd) {
   return found.map((file) => resolve(cwd ?? process.cwd(), file));
 }
 
-export function decide(event, policy) {
+/** Why a write must wait for a Coordinator holder, or null. `holders(resource)` lists live holders. */
+export function heldReason(event, policy, holders) {
+  const held = policy?.heldPaths;
+  const tool = String(event?.tool_name ?? '').toLowerCase();
+  if (!held || typeof holders !== 'function' || !WRITE_TOOLS.has(tool)) return null;
+  for (const file of targets(event.tool_input ?? {}, event.cwd)) {
+    const tree = worktreeOf(file);
+    if (!tree || tree.linked) continue;
+    const path = relative(tree.root, file).split(sep).join('/');
+    for (const [resource, globs] of Object.entries(held)) {
+      if (!globs.some((glob) => globRegex(glob).test(path))) continue;
+      const live = holders(resource, tree.root);
+      if (!live.length) continue;
+      const who = live.map((entry) => `${entry.owner}${entry.runtime ? ` (${entry.runtime})` : ''}${entry.purpose ? `: ${entry.purpose}` : ''}`).join('; ');
+      return `Waiting on ${who} — ${resource} is held, so ${path} in the primary checkout cannot change now. `
+        + 'Queue for it (coordinator_call request + claim), record a "Waiting on" line with your next step, and resume after its released message; '
+        + 'or make the change in a linked worktree and merge it once the resource is free.';
+    }
+  }
+  return null;
+}
+
+export function decide(event, policy, holders) {
+  const waiting = heldReason(event, policy, holders);
+  if (waiting) return waiting;
   const roles = policy?.roles ?? {};
   const rules = roles[norm(event?.agent_type)];
   if (!rules) return null;
@@ -138,12 +164,33 @@ export function decide(event, policy) {
   return `${who}: ${tool || 'this tool'} is not allowed for this role. Report findings instead.`;
 }
 
+function commonDir(cwd) {
+  return execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+  }).trim();
+}
+
+/** Read-only view of the Coordinator store: requests holding exactly this named resource. Self-contained, because
+ *  Codex runs a copy of this file outside the plugin. No store means no holders. */
+export function readHolders(DatabaseSync, cwd, resource) {
+  const path = join(commonDir(cwd), 'development-team-coordinator.sqlite');
+  if (!existsSync(path)) return [];
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const hasHolds = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'coordinator_holds'").get();
+    return db.prepare(`SELECT g.id, g.owner ${hasHolds ? ', h.purpose, h.runtime' : ''}
+      FROM coordinator_grants_v7 g ${hasHolds ? 'LEFT JOIN coordinator_holds h ON h.id = g.id' : ''}, json_each(g.resources) r
+      WHERE g.state = 'held' AND r.value = ? ORDER BY g.sequence`).all(resource.toLowerCase())
+      .map((row) => ({ id: row.id, owner: row.owner, ...(row.purpose ? { purpose: row.purpose } : {}),
+        ...(row.runtime ? { runtime: row.runtime } : {}) }));
+  } finally {
+    db.close();
+  }
+}
+
 export function loadPolicy(cwd) {
   try {
-    const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
-    }).trim();
-    return JSON.parse(readFileSync(join(common, POLICY_FILE), 'utf8'));
+    return JSON.parse(readFileSync(join(commonDir(cwd), POLICY_FILE), 'utf8'));
   } catch {
     return null;
   }
@@ -159,7 +206,19 @@ async function main() {
     return; // not ours to judge
   }
   const cwd = event.cwd && isAbsolute(event.cwd) ? event.cwd : process.cwd();
-  const reason = decide(event, loadPolicy(cwd));
+  const policy = loadPolicy(cwd);
+  let holders;
+  if (policy?.heldPaths) {
+    const { DatabaseSync } = await import('node:sqlite');
+    holders = (resource, root) => {
+      try {
+        return readHolders(DatabaseSync, root, resource);
+      } catch {
+        return [{ owner: 'unknown holder', purpose: 'the Coordinator store could not be read' }];
+      }
+    };
+  }
+  const reason = decide(event, policy, holders);
   if (reason) {
     process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
       permissionDecisionReason: reason } }));

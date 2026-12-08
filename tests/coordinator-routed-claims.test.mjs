@@ -756,7 +756,7 @@ test('a schema 7 store gains only the audit index', async (t) => {
   assert.equal(held.state, 'held');
   const snapshot = () => sql(f, (db) => ({ data: tableData(db), schema: schemaObjects(db),
     version: db.prepare('PRAGMA user_version').get().user_version }));
-  assert.equal(snapshot().version, 8);
+  assert.equal(snapshot().version, 9);
   sql(f, (db) => db.exec(`DROP INDEX IF EXISTS ${indexName}; PRAGMA user_version = 7`));
   const before = snapshot();
   assert.equal(before.version, 7);
@@ -764,7 +764,7 @@ test('a schema 7 store gains only the audit index', async (t) => {
 
   f.run(['status']);
   const after = snapshot();
-  assert.equal(after.version, 8);
+  assert.equal(after.version, 9);
   assert.deepEqual(after.data, before.data);
   assert.deepEqual(after.schema.filter((row) => row.name !== indexName), before.schema);
   const added = after.schema.filter((row) => row.name === indexName);

@@ -202,12 +202,21 @@ function openStore(commonDir) {
 }
 
 // Runs once per store version; every Coordinator command used to repeat it.
-const storeVersion = 8;
+const storeVersion = 9;
 
 function migrate(db) {
   if (db.prepare('PRAGMA user_version').get().user_version < 7) migrateToV7(db);
   // Schema 8 only adds an index; tables, views and rows stay as schema 7 left them.
+  // Schema 9 adds side tables only, so older clients keep working: they treat a shared hold as exclusive.
   db.exec(`CREATE INDEX IF NOT EXISTS coordinator_audit_request_event ON coordinator_audit (request_id, event);
+    CREATE TABLE IF NOT EXISTS coordinator_holds (
+      id TEXT PRIMARY KEY, shared INTEGER NOT NULL DEFAULT 0, purpose TEXT, runtime TEXT
+    );
+    CREATE TABLE IF NOT EXISTS coordinator_messages (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, sender TEXT, sender_owner TEXT,
+      kind TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, acked_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS coordinator_messages_recipient ON coordinator_messages (recipient, acked_at);
     PRAGMA user_version = ${storeVersion}`);
 }
 
@@ -450,6 +459,70 @@ function refuseCredentialInAudit(db, value) {
   }
 }
 
+const ownerPattern = /^[a-zA-Z0-9][a-zA-Z0-9 ._-]*$/;
+const messageKinds = new Set(['released', 'continue', 'info', 'question', 'reply']);
+const flagNames = { request: ['shared', 'purpose', 'runtime'], release: ['result'] };
+
+// Optional `--name[=value]` flags for request and release; every other argument keeps its position.
+function splitFlags(command, values) {
+  const allowed = flagNames[command];
+  if (!allowed) return { values, flags: {} };
+  const flags = {};
+  const rest = [];
+  for (const value of values) {
+    const match = /^--([a-z]+)(?:=([\s\S]*))?$/.exec(value);
+    if (!match || !allowed.includes(match[1])) { rest.push(value); continue; }
+    if (Object.hasOwn(flags, match[1])) throw new Error(`Repeated --${match[1]}.`);
+    flags[match[1]] = match[2] ?? true;
+  }
+  if (flags.shared !== undefined && flags.shared !== true) throw new Error('--shared takes no value.');
+  for (const [name, limit] of [['purpose', 200], ['result', 1024]]) {
+    if (flags[name] !== undefined && (typeof flags[name] !== 'string' || !flags[name].trim() || flags[name].length > limit
+        || /[\x00-\x08\x0b-\x1f\x7f]/.test(flags[name]))) throw new Error(`--${name} needs 1 to ${limit} printable characters.`);
+  }
+  if (flags.runtime !== undefined && !/^[a-z0-9][a-z0-9-]{0,31}$/.test(flags.runtime)) throw new Error('Invalid --runtime.');
+  return { values: rest, flags };
+}
+
+function holdsOf(db) {
+  return new Map(db.prepare('SELECT id, shared, purpose, runtime FROM coordinator_holds').all().map((row) => [row.id, row]));
+}
+
+// Two shared holds never exclude each other; a shared and an exclusive hold on overlapping resources do.
+function grantsConflict(left, right, holds) {
+  if (holds.get(left.id)?.shared && holds.get(right.id)?.shared) return false;
+  return conflicts(JSON.parse(left.resources), JSON.parse(right.resources));
+}
+
+function holdFields(hold) {
+  return { ...(hold?.shared ? { shared: true } : {}), ...(hold?.purpose ? { purpose: hold.purpose } : {}),
+    ...(hold?.runtime ? { runtime: hold.runtime } : {}) };
+}
+
+function postMessage(db, recipient, sender, kind, body) {
+  const text = JSON.stringify(body);
+  if (text.length > 4096) throw new Error('Message body is too large.');
+  refuseCredentialInAudit(db, text);
+  return db.prepare(`INSERT INTO coordinator_messages (recipient, sender, sender_owner, kind, body, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(recipient, sender?.id ?? null, sender?.owner ?? null, kind, text, now()).lastInsertRowid;
+}
+
+// On release, tell every queued request that was waiting on this one, and who (if anyone) still holds its resources.
+function notifyReleased(db, row, result) {
+  const holds = holdsOf(db);
+  const live = db.prepare(`SELECT id, owner, resources, state FROM coordinator_grants_v7
+    WHERE state IN ('held', 'queued') AND id != ?`).all(row.id);
+  let sent = 0;
+  for (const waiter of live.filter((other) => other.state === 'queued' && grantsConflict(row, other, holds))) {
+    const remaining = live.filter((other) => other.state === 'held' && other.id !== waiter.id && grantsConflict(waiter, other, holds))
+      .map((other) => ({ id: other.id, owner: other.owner, ...holdFields(holds.get(other.id)) }));
+    postMessage(db, waiter.id, row, 'released', { resources: JSON.parse(row.resources),
+      ...(result !== undefined ? { result } : {}), remaining_holders: remaining });
+    sent += 1;
+  }
+  return sent;
+}
+
 function validatePolicy(policy) {
   if (!policy || typeof policy !== 'object' || Array.isArray(policy)
       || !policy.fixtures || typeof policy.fixtures !== 'object' || Array.isArray(policy.fixtures)) {
@@ -550,7 +623,8 @@ async function readCapabilities(count) {
 }
 
 export async function coordinate(args, { loadPolicy } = {}) {
-  const [command, ...values] = args;
+  const [command, ...rawValues] = args;
+  const { values, flags } = splitFlags(command, rawValues);
   const root = gitPath('--show-toplevel');
   const commonDir = gitPath('--git-common-dir');
   try {
@@ -566,17 +640,20 @@ export async function coordinate(args, { loadPolicy } = {}) {
     'request-hotfix-priority': [4], 'authorize-odoo-borrow': [2],
     'settle-odoo-borrow': [3], 'fail-odoo-borrow': [3],
     'request-routed': [2], 'approve-routed-priority': [3], 'verify-routed-result': [4], 'requeue-routed': [4],
-    'withdraw-routed-route': [2], 'set-routed-availability': [2] };
-  if (command !== 'request' && !Object.hasOwn(counts, command)) {
+    'withdraw-routed-route': [2], 'set-routed-availability': [2], inbox: [1], send: [4], ack: [2] };
+  if (command !== 'request' && command !== 'check' && !Object.hasOwn(counts, command)) {
     throw new Error(`Usage: coordinator request|${Object.keys(counts).join('|')}`);
   }
   if (counts[command] && !counts[command].includes(values.length)) throw new Error('Invalid Coordinator arguments.');
-  const secretCount = ['handoff', 'recover', 'request-hotfix-priority'].includes(command) ? 2
+  if (command === 'check' && (values.length < 1 || values.length > 64)) throw new Error('Check needs 1 to 64 resources.');
+  if (command === 'ack' && !uuid.test(values[0]) && !ownerPattern.test(values[0] ?? '')) throw new Error('Invalid recipient.');
+  const secretCount = command === 'ack' ? (uuid.test(values[0]) ? 1 : 0)
+    : ['handoff', 'recover', 'request-hotfix-priority'].includes(command) ? 2
     : ['authority-init', 'policy-sync', 'quarantine', 'withdraw', 'claim', 'release', 'cancel',
       'check-held', 'authorize-hotfix', 'checkpoint-hotfix', 'authorize-release', 'release-check',
       'authorize-critical-test', 'authorize-odoo-borrow', 'settle-odoo-borrow', 'fail-odoo-borrow',
       'approve-routed-priority', 'verify-routed-result', 'requeue-routed', 'withdraw-routed-route',
-      'set-routed-availability'].includes(command) ? 1 : 0;
+      'set-routed-availability', 'send'].includes(command) ? 1 : 0;
   const secrets = secretCount ? await readCapabilities(secretCount) : [];
   const [capability, nextCapability] = secrets;
   let owner;
@@ -590,6 +667,10 @@ export async function coordinate(args, { loadPolicy } = {}) {
     newResources = routed ? [] : [...new Set(values.slice(1).map((value) => normalizeResource(value, root)))].sort();
     if (newResources.includes(borrowedOdoo) && newResources.length !== 1) {
       throw new Error('A borrowed Odoo slot must be requested on its own.');
+    }
+    if (flags.shared && (routed || newResources.some((resource) => odooPools.has(resource) || odooMaintenance.has(resource)
+        || resource === staging || routeSlots.has(resource)))) {
+      throw new Error('Shared holds apply only to file: and plain named resources.');
     }
     const pools = newResources.filter((resource) => odooPools.has(resource));
     if (pools.length && (pools.length > 1 || newResources.some((resource) => odooMaintenance.has(resource) || resource === staging))) {
@@ -608,6 +689,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
     }
     if (command === 'status') {
       return transaction(db, () => {
+        const holds = holdsOf(db);
         const rows = db.prepare(`SELECT g.id, owner, resources, state, requested_at, claimed_at, generation, b.yield_by,
             r.candidate AS routed_candidate, r.routes, r.dependencies, r.approved, r.verified_digest
           FROM coordinator_grants_v7 g LEFT JOIN coordinator_odoo_borrows b ON b.request_id = g.id
@@ -632,7 +714,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
         return { epoch: authority?.epoch ?? null, fixtures: policy ? JSON.parse(policy.fixtures) : {},
           requests: rows.map(({ yield_by, routed_candidate, routes, dependencies, approved, verified_digest, ...row }) =>
             ({ ...row, state: quarantined.has(row.id) ? 'quarantined' : row.id === suspended ? 'suspended' : row.state,
-            resources: JSON.parse(row.resources), age_seconds: age(row),
+            resources: JSON.parse(row.resources), age_seconds: age(row), ...holdFields(holds.get(row.id)),
             ...(yield_by ? { yield_by } : {}),
             ...(routes ? { routing: { candidate: routed_candidate, routes: JSON.parse(routes), ...routeFields(row.id),
               depends_on: JSON.parse(dependencies), approved_critical: Boolean(approved), verified: Boolean(verified_digest),
@@ -641,6 +723,29 @@ export async function coordinate(args, { loadPolicy } = {}) {
             ...(priority.has(row.id) ? { ...priority.get(row.id),
               priority: row.id === handoff?.hotfix_id ? 'authorized' : 'verification-requested' } : {}) })) };
       }, 'DEFERRED');
+    }
+    if (command === 'check') {
+      const wanted = [...new Set(values.map((value) => normalizeResource(value, root)))];
+      return transaction(db, () => {
+        const holds = holdsOf(db);
+        const quarantined = new Set(db.prepare('SELECT request_id FROM coordinator_quarantine').all().map((row) => row.request_id));
+        const rows = db.prepare(`SELECT id, owner, resources, state, requested_at, claimed_at FROM coordinator_grants_v7
+          WHERE state IN ('held', 'queued') ORDER BY sequence`).all();
+        return { resources: wanted.map((resource) => {
+          const entries = rows.filter((row) => conflicts([resource], JSON.parse(row.resources))).map((row) => ({
+            id: row.id, owner: row.owner, state: quarantined.has(row.id) ? 'quarantined' : row.state,
+            resources: JSON.parse(row.resources), age_seconds: age(row), ...holdFields(holds.get(row.id)) }));
+          return { resource, held: entries.some((entry) => entry.state !== 'queued'), entries };
+        }) };
+      }, 'DEFERRED');
+    }
+    if (command === 'inbox') {
+      const [recipient] = values;
+      if (!uuid.test(recipient) && !ownerPattern.test(recipient ?? '')) throw new Error('Invalid recipient.');
+      return transaction(db, () => ({ messages: db.prepare(`SELECT seq, sender, sender_owner, kind, body, created_at
+        FROM coordinator_messages WHERE recipient = ? AND acked_at IS NULL ORDER BY seq`).all(recipient)
+        .map(({ sender, sender_owner: senderOwner, body, ...message }) => ({ ...message, from: sender, from_owner: senderOwner,
+          body: JSON.parse(body) })) }), 'DEFERRED');
     }
     if (command === 'audit') {
       return transaction(db, () => ({ events: db.prepare('SELECT sequence, event, request_id, detail, created_at FROM coordinator_audit ORDER BY sequence').all()
@@ -695,8 +800,16 @@ export async function coordinate(args, { loadPolicy } = {}) {
           AND id NOT IN (SELECT hotfix_id FROM coordinator_hotfix_v5)
           AND id NOT IN (SELECT id FROM coordinator_routed_jobs)`)
           .run(cutoff);
+        db.prepare(`DELETE FROM coordinator_holds WHERE id NOT IN (SELECT id FROM coordinator_grants_v7)`).run();
+        db.prepare(`DELETE FROM coordinator_messages WHERE created_at < ? AND (acked_at IS NOT NULL
+          OR recipient IN (SELECT id FROM coordinator_grants_v7 WHERE state IN ('released', 'cancelled')))`).run(cutoff);
         db.prepare('INSERT INTO coordinator_grants_v7 (id, capability_hash, owner, resources, state, requested_at) VALUES (?, ?, ?, ?, ?, ?)')
           .run(id, hash(capability), owner, JSON.stringify(newResources), 'queued', now());
+        if (flags.shared || flags.purpose || flags.runtime) {
+          if (flags.purpose) refuseCredentialInAudit(db, flags.purpose);
+          db.prepare('INSERT INTO coordinator_holds (id, shared, purpose, runtime) VALUES (?, ?, ?, ?)')
+            .run(id, flags.shared ? 1 : 0, flags.purpose ?? null, flags.runtime ?? null);
+        }
         if (routed) {
           const exists = db.prepare('SELECT 1 FROM coordinator_routed_jobs WHERE id = ?');
           const { declared, available } = routed;
@@ -712,7 +825,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
           db.prepare(`UPDATE coordinator_odoo_borrows SET yield_by = ? WHERE yield_by IS NULL AND request_id IN
             (SELECT id FROM coordinator_grants_v7 WHERE state = 'held')`).run(due);
         }
-        return { id, capability, state: 'queued' };
+        return { id, capability, state: 'queued', ...(flags.shared ? { shared: true } : {}) };
       }
       const handoff = hotfixHandoff(db);
       if (command === 'authorize-odoo-borrow' || command === 'settle-odoo-borrow') {
@@ -902,7 +1015,28 @@ export async function coordinate(args, { loadPolicy } = {}) {
         audit(db, command, id, { generation: job.generation, candidate: proof, digest });
         return { state: 'verified' };
       }
+      if (command === 'ack') {
+        const [recipient, seq] = values;
+        if (uuid.test(recipient)) authenticate(db, recipient, capability);
+        if (!/^[1-9][0-9]*$/.test(seq ?? '')) throw new Error('Invalid message number.');
+        const changed = db.prepare('UPDATE coordinator_messages SET acked_at = ? WHERE recipient = ? AND seq = ? AND acked_at IS NULL')
+          .run(now(), recipient, Number(seq)).changes;
+        if (!changed) throw new Error('No unread message with that number for this recipient.');
+        return { seq: Number(seq), state: 'acked' };
+      }
       const row = authenticate(db, values[0], capability);
+      if (command === 'send') {
+        const [, recipient, kind, text] = values;
+        if (!uuid.test(recipient ?? '') && !ownerPattern.test(recipient ?? '')) throw new Error('Invalid recipient.');
+        if (uuid.test(recipient) && !db.prepare('SELECT 1 FROM coordinator_grants_v7 WHERE id = ?').get(recipient)) {
+          throw new Error('Unknown recipient request.');
+        }
+        if (!messageKinds.has(kind)) throw new Error(`Message kind must be one of ${[...messageKinds].join(', ')}.`);
+        let body;
+        try { body = JSON.parse(text); } catch { throw new Error('Message body must be JSON.'); }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Message body must be a JSON object.');
+        return { seq: Number(postMessage(db, recipient, row, kind, body)), state: 'sent' };
+      }
       const routedJob = db.prepare('SELECT candidate, routes FROM coordinator_routed_jobs WHERE id = ?').get(row.id);
       if (command === 'withdraw-routed-route') {
         if (!routedJob || row.state !== 'queued') throw new Error('Route withdrawal requires a queued routed ticket.');
@@ -1066,6 +1200,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
           LEFT JOIN coordinator_odoo_borrows b ON b.request_id = g.id
           WHERE g.id != ? AND g.state IN ('held', 'queued')`).all(row.id);
         let enqueuedInPool = 0;
+        const holds = holdsOf(db);
         const blocked = others.some((other) => {
           const competing = JSON.parse(other.resources);
           if (other.state === 'queued' && ((competing.includes(borrowedOdoo) && (hasPendingCritical || !other.borrow_approved))
@@ -1074,6 +1209,7 @@ export async function coordinate(args, { loadPolicy } = {}) {
           const otherRank = queueRank(other.id, handoff);
           if (other.state !== 'held' && !(otherRank < rank || (otherRank === rank && other.sequence < row.sequence))) return false;
           if (pool && competing.includes(pool)) enqueuedInPool += 1;
+          if (holds.get(row.id)?.shared && holds.get(other.id)?.shared) return false;
           return conflicts(resources, competing);
         });
         if (blocked || (pool && enqueuedInPool >= odooPools.get(pool))) return { state: 'queued' };
@@ -1091,10 +1227,12 @@ export async function coordinate(args, { loadPolicy } = {}) {
         if (options.length > 1) throw new Error('Invalid release arguments.');
         if (row.grant_fenced || generation !== undefined) requireGeneration(row, generation);
         const cleanup = cleanupEvidence(db, row, options[0]);
+        if (flags.result !== undefined) refuseCredentialInAudit(db, flags.result);
         db.prepare("UPDATE coordinator_grants_v7 SET state = 'released' WHERE id = ?").run(row.id);
         finishRequest(db, row.id);
         audit(db, 'release', row.id, { cleanup });
-        return { state: 'released' };
+        const notified = notifyReleased(db, row, flags.result);
+        return { state: 'released', ...(notified ? { notified } : {}) };
       }
       if (row.state !== 'queued') throw new Error('Only queued requests can be cancelled.');
       if (handoffInProgress(handoff) && row.id === handoff.holder_id) throw new Error('Cannot cancel a suspended holder.');

@@ -13,13 +13,17 @@ const capabilityPattern = /^[0-9a-f]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const fields = {
   status: [[], []],
-  request: [['owner', 'resources'], []],
+  request: [['owner', 'resources'], ['shared', 'purpose', 'runtime']],
+  check: [['resources'], []],
+  send: [['id', 'to', 'kind', 'body'], ['capability']],
+  inbox: [['to'], []],
+  ack: [['to', 'seq'], ['capability']],
   'request-routed': [['owner', 'candidate', 'routes'], ['depends_on', 'available_routes']],
   claim: [['id'], ['capability', 'resource']],
   'withdraw-routed-route': [['id', 'resource'], ['capability']],
   'set-routed-availability': [['id', 'routes'], ['capability']],
   cancel: [['id'], ['capability']],
-  release: [['id'], ['capability', 'cleanup_evidence', 'generation']],
+  release: [['id'], ['capability', 'cleanup_evidence', 'generation', 'result']],
   'fail-odoo-borrow': [['id', 'generation', 'reason'], ['capability']],
   'check-held': [['id', 'resource'], ['capability', 'candidate']],
   'release-check': [['id', 'generation', 'candidate', 'mode'], ['capability']],
@@ -38,7 +42,10 @@ const tool = {
     'claim can name a specific route the runner has verified. A routed claim returns its selected resource.',
     'withdraw-routed-route takes id and resource, permanently removing one route from a queued routed ticket, even if it is currently unavailable.',
     'set-routed-availability takes id and routes, replacing a queued routed ticket\'s available routes with any subset (or none) of its admitted routes that have not been withdrawn; a list naming a withdrawn route is refused. If the ticket has damaged withdrawal evidence, no route can be restored.',
-    'claim, release and cancel take that id. release can also take cleanup_evidence, a project-relative evidence file.',
+    'request can also take shared (true: holds that never exclude each other, only exclusive ones), purpose (why, shown to waiters) and runtime (claude, codex, ...).',
+    'check takes resources and returns, for each, who holds or queues for it, with purpose, runtime, shared and age. It needs no id.',
+    'claim, release and cancel take that id. release can also take cleanup_evidence, a project-relative evidence file, and result (a short outcome). Release writes a released message, with that result and any remaining holders, to every queued request that was waiting on it.',
+    'Mailbox: send takes your request id, to (a request id or owner name), kind (released, continue, info, question or reply) and body (a JSON object). inbox takes to and lists unread messages; ack takes to and seq. Nothing wakes the recipient: read inbox when you resume.',
     'check-held takes id and resource, with candidate required for an authorized hotfix.',
     'A borrowed Odoo grant exposes yield_by through check-held. Stop and verify the owned clone before supervisor settlement. fail-odoo-borrow quarantines an exact generation if cleanup fails.',
     'release-check returns the supervisor-authorized release record for the current held generation.',
@@ -86,7 +93,14 @@ function credentialFile(project, id) {
 }
 
 async function withStoredCredential(project, operation, payload) {
-  if (!['claim', 'withdraw-routed-route', 'set-routed-availability', 'cancel', 'release','check-held', 'release-check', 'request-hotfix-priority', 'fail-odoo-borrow'].includes(operation)
+  if (operation === 'ack' && payload && typeof payload === 'object' && payload.capability === undefined && uuid.test(payload.to ?? '')) {
+    try {
+      return { ...payload, capability: (await readFile(credentialFile(project, payload.to), 'utf8')).trim() };
+    } catch {
+      throw new Error('No stored credential for this request. Pass the capability a supervisor issued.');
+    }
+  }
+  if (!['claim', 'withdraw-routed-route', 'set-routed-availability', 'cancel', 'release','check-held', 'release-check', 'request-hotfix-priority', 'fail-odoo-borrow', 'send'].includes(operation)
       || !payload || typeof payload !== 'object' || payload.capability !== undefined) return payload;
   if (!uuid.test(payload.id ?? '')) throw new Error('Invalid request ID.');
   try {
@@ -113,7 +127,12 @@ function commandFor(project, operation, payload) {
         || resources.some((resource) => typeof resource !== 'string')) {
       throw new Error('Request needs an owner and a list of resource strings.');
     }
-    return { args: [...args, owner, ...resources], input: '' };
+    const { shared, purpose, runtime } = payload;
+    if ((shared !== undefined && typeof shared !== 'boolean') || (purpose !== undefined && typeof purpose !== 'string')
+        || (runtime !== undefined && typeof runtime !== 'string')) throw new Error('Invalid shared, purpose or runtime.');
+    const flags = [...(shared ? ['--shared'] : []), ...(purpose !== undefined ? [`--purpose=${purpose}`] : []),
+      ...(runtime !== undefined ? [`--runtime=${runtime}`] : [])];
+    return { args: [...args, owner, ...resources, ...flags], input: '' };
   }
   if (operation === 'request-routed') {
     const { owner, candidate, routes, depends_on: dependsOn, available_routes: availableRoutes } = payload;
@@ -123,6 +142,23 @@ function commandFor(project, operation, payload) {
     return { args: [...args, owner, JSON.stringify({ candidate, routes, dependsOn, availableRoutes })], input: '' };
   }
   if (operation === 'status') return { args, input: '' };
+  if (operation === 'check') {
+    const { resources } = payload;
+    if (!Array.isArray(resources) || resources.length < 1 || resources.length > 64 || resources.some((value) => typeof value !== 'string')) {
+      throw new Error('Check needs a list of resource strings.');
+    }
+    return { args: [...args, ...resources], input: '' };
+  }
+  if (operation === 'inbox') {
+    if (typeof payload.to !== 'string') throw new Error('Inbox needs a recipient.');
+    return { args: [...args, payload.to], input: '' };
+  }
+  if (operation === 'ack') {
+    const { to, seq, capability: ackCapability } = payload;
+    if (typeof to !== 'string' || !Number.isSafeInteger(seq) || seq < 1) throw new Error('Ack needs a recipient and message number.');
+    if (uuid.test(to) && (typeof ackCapability !== 'string' || !capabilityPattern.test(ackCapability))) throw new Error('Invalid request credentials.');
+    return { args: [...args, to, String(seq)], input: uuid.test(to) ? ackCapability : '' };
+  }
   const { id, capability, cleanup_evidence: evidence, generation, resource, candidate, mode } = payload;
   if (typeof id !== 'string' || !uuid.test(id) || typeof capability !== 'string' || !capabilityPattern.test(capability)
       || (evidence !== undefined && typeof evidence !== 'string')) {
@@ -167,7 +203,16 @@ function commandFor(project, operation, payload) {
     }
     return { args: [...args, String(generation), stagingId, receiptDigest], input: `${capability}\n${stagingCapability}` };
   }
+  if (operation === 'send') {
+    const { to, kind, body } = payload;
+    if (typeof to !== 'string' || typeof kind !== 'string' || !body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new Error('Send needs to, kind and a JSON object body.');
+    }
+    args.push(to, kind, JSON.stringify(body));
+  }
   if (operation === 'release') {
+    if (payload.result !== undefined && typeof payload.result !== 'string') throw new Error('Release result must be text.');
+    if (payload.result !== undefined) args.push(`--result=${payload.result}`);
     if (evidence !== undefined) args.push(evidence);
     if (generation !== undefined) args.push(`--generation=${generation}`);
   }

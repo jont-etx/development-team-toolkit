@@ -116,3 +116,55 @@ test('the Claude plugin ships the guard as a PreToolUse hook', async () => {
   const manifest = JSON.parse(await readFile(join(plugin, '.claude-plugin', 'plugin.json'), 'utf8'));
   assert.equal(manifest.hooks.PreToolUse[0].hooks[0].command, 'node "${CLAUDE_PLUGIN_ROOT}/bin/role-guard.mjs"');
 });
+
+test('held paths stop any session, parent included, from writing in the primary checkout while another holds them', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'held-paths-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  git(root, 'init', '-q');
+  git(root, 'commit', '-q', '--allow-empty', '-m', 'base');
+  const linked = join(root, 'wt');
+  git(root, 'worktree', 'add', '-q', linked);
+  const policy = { heldPaths: { 'resource:trusted': ['tools/**'] }, roles: {} };
+  const holders = (live) => (resource) => (resource === 'resource:trusted' ? live : []);
+  const gate = [{ owner: 'gate', runtime: 'claude', purpose: 'gate run' }];
+  const edit = (file, cwd = root) => ({ tool_name: 'Edit', tool_input: { file_path: file }, cwd });
+  const patch = (path, cwd = root) => ({ tool_name: 'apply_patch', cwd,
+    tool_input: { command: `*** Begin Patch\n*** Add File: ${path}\n+x\n*** End Patch` } });
+
+  assert.match(decide(edit(join(root, 'tools', 'a.py')), policy, holders(gate)), /^Waiting on gate \(claude\): gate run/);
+  assert.match(decide(patch('tools/new.py'), policy, holders(gate)), /resource:trusted is held/);
+  assert.equal(decide(edit(join(root, 'docs', 'a.md')), policy, holders(gate)), null);
+  assert.equal(decide(edit(join(linked, 'tools', 'a.py'), linked), policy, holders(gate)), null);
+  assert.equal(decide(patch('tools/new.py'), policy, holders([])), null);
+  assert.equal(decide({ tool_name: 'Bash', tool_input: { command: 'echo x > tools/a.py' }, cwd: root }, policy, holders(gate)), null);
+
+  // The real hook process reads the live Coordinator store: Claude's Edit and Codex's apply_patch are both refused.
+  await writeFile(join(root, 'seed.json'), JSON.stringify({ schemaVersion: 1, id: 'p', title: 'P',
+    rolePolicy: { heldPaths: { 'resource:trusted': ['tools/**'] } } }));
+  run(root, ['init', 'seed.json']);
+  run(root, ['sync-claude']);
+  const coordinate = (args, input = '') => {
+    const result = spawnSync(process.execPath, [cli, 'coordinate', ...args], { cwd: root, encoding: 'utf8', input });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const hook = (event) => {
+    const result = spawnSync(process.execPath, [guard], { input: JSON.stringify(event), encoding: 'utf8' });
+    return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
+  };
+  assert.equal(hook(edit(join(root, 'tools', 'a.py'))), null);
+  const held = coordinate(['request', 'gate', 'resource:trusted', '--shared', '--purpose=gate run', '--runtime=codex']);
+  coordinate(['claim', held.id], held.capability);
+  const claude = hook(edit(join(root, 'tools', 'a.py')));
+  assert.equal(claude.permissionDecision, 'deny');
+  assert.match(claude.permissionDecisionReason, /Waiting on gate \(codex\): gate run/);
+  assert.equal(hook({ ...patch('tools/b.py'), agent_type: 'toolkit-developer' }).permissionDecision, 'deny');
+  coordinate(['release', held.id], held.capability);
+  assert.equal(hook(edit(join(root, 'tools', 'a.py'))), null);
+
+  await writeFile(join(root, 'bad.json'), JSON.stringify({ schemaVersion: 1, id: 'p', title: 'P',
+    rolePolicy: { heldPaths: { 'file:tools': ['tools/**'] } } }));
+  const bad = spawnSync(process.execPath, [cli, 'save', 'bad.json'], { cwd: root, encoding: 'utf8' });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /heldPaths/);
+});
