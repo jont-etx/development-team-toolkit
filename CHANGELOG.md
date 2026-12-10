@@ -3,6 +3,10 @@
 Releases are tagged `vX.Y.Z`. `node scripts/release.mjs <version>` adds the next entry from the commits since the
 last tag.
 
+## 0.19.1 - 2026-12-10
+
+- feat: pin evidence and scope in compact handoffs
+
 ## 0.19.0 - 2026-12-08
 
 - feat(coordinator): shared holds, hold purpose, check, durable mailbox and held-path guard
