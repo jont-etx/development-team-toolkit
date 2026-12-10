@@ -487,7 +487,7 @@ async function installCodexHooks(config) {
 }
 
 // Checks a handoff written from toolkit-wiki/handoff-template.md: required sections, a real base commit, owned files, checks.
-async function handoffCheck(file, config, compact = false) {
+async function handoffCheck(file, config, compact = false, setExitCode = true) {
   const text = cleanLines(await readFile(resolve(file), 'utf8')).replace(/<!--[\s\S]*?-->/g, '');
   const sections = {};
   for (const [, heading, body] of text.matchAll(/^## +(.+)\n([\s\S]*?)(?=^## |(?![\s\S]))/gm)) {
@@ -565,7 +565,7 @@ async function handoffCheck(file, config, compact = false) {
   if (/^yes$/i.test(gates.release ?? '') && !/^go(\s|$)/i.test(gates['release reviewer'] ?? '')) {
     problems.push('This handoff is a release: add "release reviewer: go <evidence>" under Gates from the Release Reviewer.');
   }
-  if (problems.length) process.exitCode = 1;
+  if (setExitCode && problems.length) process.exitCode = 1;
   const result = { file, ok: !problems.length, problems, warnings };
   if (compact && result.ok) {
     // Project-specific headings may carry their own scope or approval rules.
@@ -596,20 +596,46 @@ async function handoffEvidence(revision, path, checksum, copy) {
   return { revision, path, sha256, bytes: bytes.length, ...(copy ? { copy } : {}) };
 }
 
+async function syncShadow(file, source, config, label = file, bind = false) {
+  const result = await handoffCheck(file, config, true, false);
+  if (!result.packet) return { capture: 'unavailable', reason: 'Checked handoff is unavailable' };
+  const { captureShadowOutcome } = await import('./specialist-evidence.mjs');
+  return captureShadowOutcome(resolve(process.env.DEV_TEAM_SHADOW_LEDGER), resolve(file), result.packet,
+    process.env.CODEX_THREAD_ID, resolve(source), relative(project, resolve(label)).split('\\').join('/'), bind);
+}
+
 async function main([command, ...args]) {
   if (command === 'handoff') {
     const [action, first, second, third, flag, destination] = args;
     const compact = args.length === 4 && second === '--format' && third === 'compact';
     if (action === 'check' && (args.length === 2 || compact)) {
       const store = await settingsStore();
-      return handoffCheck(first, (await exists(store.file)) ? validateProject(await readJson(store.file)) : undefined, compact);
+      const result = await handoffCheck(first, (await exists(store.file)) ? validateProject(await readJson(store.file)) : undefined, compact);
+      if (result.packet && process.env.DEV_TEAM_SHADOW_LEDGER) {
+        try {
+          const { prepareShadow } = await import('./specialist-evidence.mjs');
+          const { packet, ...shadow } = prepareShadow(resolve(process.env.DEV_TEAM_SHADOW_LEDGER), resolve(first),
+            result.packet, process.env.CODEX_THREAD_ID);
+          if (packet) result.packet = packet;
+          result.shadow = shadow;
+        } catch {
+          result.shadow = { capture: 'unavailable', reason: 'Could not initialize shadow capture' };
+        }
+      }
+      return result;
     }
     if (action === 'evidence' && (args.length === 4 || (args.length === 6 && flag === '--copy' && destination))) {
       return handoffEvidence(first, second, third, destination);
     }
     if (action === 'shadow' && ((first === 'report' && args.length === 3) ||
-        (['dispatch', 'reply', 'acceptance'].includes(first) && args.length === 4))) {
-      return (await import('./specialist-evidence.mjs')).shadowEvidence(first, resolve(second), third && resolve(third));
+        (['dispatch', 'reply', 'acceptance'].includes(first) && args.length === 4) ||
+        (first === 'acceptance' && args.length === 5))) {
+      return (await import('./specialist-evidence.mjs')).shadowEvidence(first, resolve(second), third && resolve(third), flag && resolve(flag));
+    }
+    if (action === 'shadow' && first === 'sync' && [4, 5].includes(args.length) && process.env.DEV_TEAM_SHADOW_LEDGER) {
+      const store = await settingsStore();
+      const config = (await exists(store.file)) ? validateProject(await readJson(store.file)) : undefined;
+      return syncShadow(second, third, config, flag ?? second);
     }
     throw new Error('Usage: handoff check <handoff.md> [--format compact] | handoff evidence <commit> <path> <sha256> [--copy <file>]');
   }
@@ -645,7 +671,7 @@ async function main([command, ...args]) {
       '--champion': 'champion', '--challenger': 'challenger', '--min-runs': 'minRuns', '--champion-cost': 'championCost',
       '--challenger-cost': 'challengerCost', '--review-day': 'reviewDay', '--today': 'today',
       '--promoted': 'promoted', '--previous': 'previous', '--since': 'since', '--handoffs': 'handoffs', '--days': 'days',
-      '--count': 'count' };
+      '--count': 'count', '--shadow-handoff': 'shadowHandoff' };
     const numeric = ['defects', 'minRuns', 'championCost', 'challengerCost', 'handoffs', 'days', 'count'];
     const hotAt = rest.indexOf('--hot');
     if (hotAt >= 0) { rest.splice(hotAt, 1); options.hot = true; }
@@ -666,7 +692,18 @@ async function main([command, ...args]) {
       return evals.seed(project, dir, positional[0], { ...options, patchFile: options.patchFile && resolve(options.patchFile) });
     }
     if (action === 'run' && positional.length === 1) return evals.evalRun(project, dir, resolve(positional[0]), options);
-    if (action === 'outcome' && positional.length === 1) return evals.outcome(project, dir, resolve(positional[0]), options);
+    if (action === 'outcome' && positional.length === 1) {
+      const [label] = positional;
+      const result = await evals.outcome(project, dir, resolve(label), options);
+      if (process.env.DEV_TEAM_SHADOW_LEDGER) {
+        try {
+          result.shadow = await syncShadow(options.shadowHandoff ?? label, result.file, config, label, true);
+        } catch {
+          result.shadow = { capture: 'unavailable', reason: 'Could not open the checked handoff or its original outcome' };
+        }
+      }
+      return result;
+    }
     if (action === 'report' && !positional.length) return evals.report(dir, options);
     if (action === 'checks' && !positional.length) return evals.evalChecks(project, dir, options);
     if (action === 'misses' && !positional.length) return evals.misses(dir, options);

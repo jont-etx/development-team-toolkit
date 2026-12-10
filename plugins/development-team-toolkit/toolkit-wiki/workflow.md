@@ -177,26 +177,41 @@ The challenger wins only when it passes every hard gate the champion passes and 
 
 ## Codex specialist evidence shadow run
 
-Use the normal checked compact handoff and configured role. In an approved local
-shadow run, optionally copy allowlisted metadata from existing receipts to a
-private SQLite ledger. Keep raw replies, prompts and transcript paths outside
-the ledger. Capture is independent of dispatch and acceptance.
+Use the normal checked compact handoff, configured specialist role, and ordinary
+host `eval outcome`. In an approved Codex trial, set `DEV_TEAM_SHADOW_LEDGER`
+only in the participating session to a private machine-local SQLite path.
+`CODEX_THREAD_ID` identifies the parent. Keep raw Codex rollout files local.
+Add a `## Shadow dispatch` section to the handoff with a `- field: value` bullet for each field:
 
-- Before dispatch, run `handoff shadow dispatch <local.sqlite> <receipt.json>`.
-  Supply stable `task_id`, unique `attempt_id`, `candidate_sha256`,
-  `handoff_sha256`, `parent_thread_id`, the project's existing taxonomy
-  `capability` and `action_tags`, `task_type`, separate `complexity`, and the
-  exact intended `role`, `model` and `effort`.
-- After the ordinary reply, run `handoff shadow reply <local.sqlite> <receipt.json>`.
-  Reuse task, attempt, candidate, and parent IDs. Supply native
-  `specialist_thread_id` and `specialist_turn_id`, role, and evidence source
-  (`live` or `replay`). Supply observed model, effort, and `specialist_verdict`
-  when available.
-- After the ordinary outcome, run `handoff shadow acceptance <local.sqlite> <receipt.json>`.
-  Reuse those exact IDs and evidence source. Supply the original `outcome_id`
-  and the independent `host_verdict` (`accepted`, `accepted-with-host-verification`,
-  `rework`, `rejected`, or `hold`). Supply `sendbacks` and `wait_seconds`
-  only when observed. A reattempt uses a new attempt ID under the same task.
-- Use `handoff shadow report <local.sqlite>` to inspect the local ledger.
-  Missing observations are null. Repeating identical receipts is safe.
-  Treat `capture: unavailable` as a capture result and continue ordinary work.
+- `task_id` and `attempt_id`. Start a new attempt ID for every dispatch retry.
+- `candidate_sha256` for the exact candidate.
+- `capability`, comma-separated `action_tags`, `task_type`, separate `complexity`,
+  and the intended `role`, `model`, and `effort`.
+
+Checking the compact handoff records intended dispatch and returns a packet
+with an exact-attempt marker. Pass that complete checked packet to the typed
+Codex spawn. The normal host outcome command first writes its usual receipt.
+With the opt-in active it then joins the marked spawn, native start and stop,
+and child turn to that receipt. The outcome reads the original timestamp
+string from disk before writing the shadow ledger. Model, reasoning effort
+and specialist verdict are independently observed. Missing observations
+remain null. Ambiguous or missing native receipts produce `capture: unavailable`
+without changing normal handoff validation or outcome. The shadow result
+does not grant acceptance or alter any role or gate.
+
+Keep `eval outcome <handoff.md>` pointed at the same source handoff used for
+the checked packet. An outcome with a separate ordinary label may use
+`--shadow-handoff <handoff.md>`. `handoff shadow sync <handoff.md> <outcome.jsonl>`
+can reimport the same bound source receipt after the native evidence becomes available.
+For a separately labeled outcome pass that label as the last argument. If the
+outcome could not be bound when written, it remains an ordinary outcome and the
+shadow ledger leaves it unjoined. Repeat import
+does not add rows. Use `handoff shadow report <local.sqlite>` to inspect the
+ledger. Turning off the session environment variable rolls back automatic
+capture. Keep the ledger and receipts for later read-only review.
+
+Manual replay imports remain available through `handoff shadow dispatch` and
+`handoff shadow reply` with `<local.sqlite> <receipt.json>`. Import host evidence
+with `handoff shadow acceptance <local.sqlite> <receipt.json>`. A live manual
+acceptance also needs the original ordinary outcome file as the last argument.
+A conflicting asserted timestamp, source digest, or decision is rejected.
