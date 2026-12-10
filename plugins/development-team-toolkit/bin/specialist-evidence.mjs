@@ -184,7 +184,7 @@ function dispatchContext(file, packet, parent) {
 export function prepareShadow(ledger, file, packet, parent) {
   const status = withLedger('dispatch', ledger, (db) => {
     const { marked, dispatch } = dispatchContext(file, packet, parent);
-    return { ...capture(db, 'dispatch', dispatch), packet: marked };
+    return { ...capture(db, 'dispatch', dispatch), packet: marked, spawn_task_name: 'shadow_' + dispatch.handoff_sha256 };
   });
   return status;
 }
@@ -204,15 +204,15 @@ function exact(items, reason) {
   return items[0];
 }
 
-function nativeReply(root, marked, dispatch) {
+function nativeReply(root, dispatch) {
   const parent = trace(root, dispatch.parent_thread_id);
   const metaParent = exact(parent.filter(({ type }) => type === 'session_meta'), 'Missing or ambiguous Codex parent identity');
   if (metaParent.payload?.id !== dispatch.parent_thread_id) throw new Error('Codex parent identity does not match dispatch');
   const calls = parent.filter(({ type, payload }) => {
     if (type !== 'response_item' || payload?.type !== 'function_call' || payload.name !== 'spawn_agent') return false;
     try {
-      const prompt = JSON.parse(payload.arguments).message;
-      return typeof prompt === 'string' && canonical(prompt).includes(canonical(marked));
+      // Codex can encrypt the spawn message in its rollout. The task name stays visible.
+      return JSON.parse(payload.arguments).task_name === 'shadow_' + dispatch.handoff_sha256;
     } catch {
       return false;
     }
@@ -249,7 +249,7 @@ function nativeReply(root, marked, dispatch) {
 
 export function captureShadowOutcome(ledger, file, packet, parent, source, expectedHandoff, bind = false) {
   return withLedger('acceptance', ledger, (db) => {
-    const { marked, dispatch } = dispatchContext(file, packet, parent);
+    const { dispatch } = dispatchContext(file, packet, parent);
     const stored = db.prepare("SELECT payload FROM specialist_evidence WHERE task=? AND attempt=? AND event='dispatch'")
       .get(dispatch.task_id, dispatch.attempt_id);
     const existing = stored && JSON.parse(stored.payload);
@@ -267,7 +267,7 @@ export function captureShadowOutcome(ledger, file, packet, parent, source, expec
     if (binding?.task !== dispatch.task_id || binding?.attempt !== dispatch.attempt_id ||
         binding?.handoff !== dispatch.handoff_sha256) throw new Error('Source receipt is not bound to this dispatch');
     const root = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions');
-    const reply = nativeReply(root, marked, dispatch);
+    const reply = nativeReply(root, dispatch);
     const native = capture(db, 'reply', receipt('reply', reply));
     const accepted = capture(db, 'acceptance', receipt('acceptance', { ...reply, ...outcome }));
     return { ...accepted, reply: native.capture };

@@ -134,20 +134,21 @@ test('normal handoff and outcome join exact native Codex events and fail indepen
   const start = check();
   assert.equal(start.shadow.capture, 'recorded', start.shadow.reason);
   assert.equal(check().shadow.capture, 'already-recorded');
+  assert.equal(start.shadow.spawn_task_name, 'shadow_' + report()[0].handoff_sha256);
   assert.equal(outcome().shadow.capture, 'unavailable');
   const lines = (thread, rows) => writeFileSync(join(sessions, 'rollout-' + thread + '.jsonl'),
     rows.map((row) => JSON.stringify(row)).join('\n'));
-  const parentRows = (message) => [
+  const parentRows = (task_name) => [
     { type: 'session_meta', payload: { id: 'hub-1' } },
-    { type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', call_id: 'call-1', arguments: JSON.stringify({ message }) } },
+    { type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', call_id: 'call-1', arguments: JSON.stringify({ task_name, message: "opaque native payload" }) } },
     ...[['started', 'call-1'], ['completed', 'subagent-completed-turn-1']].map(([kind, id]) => ({
       type: 'event_msg', payload: { type: 'item_completed',
         item: { type: 'SubAgentActivity', kind, id, agent_thread_id: 'specialist-1' } },
     })),
   ];
-  lines('hub-1', parentRows('different packet'));
+  lines('hub-1', parentRows('different_attempt'));
   assert.equal(outcome().shadow.capture, 'unavailable');
-  lines('hub-1', parentRows(start.packet));
+  lines('hub-1', parentRows(start.shadow.spawn_task_name));
   const child = (parent) => [
     { type: 'session_meta', payload: { id: 'specialist-1', source: { subagent: {
       thread_spawn: { parent_thread_id: parent, agent_role: 'CPD QA Code' },
@@ -187,7 +188,7 @@ test('normal handoff and outcome join exact native Codex events and fail indepen
   const retry = check();
   assert.equal(retry.shadow.capture, 'recorded');
   assert.match(run(['handoff', 'shadow', 'sync', file, finished.file]).reason, /not bound/);
-  lines('hub-1', parentRows(retry.packet));
+  lines('hub-1', parentRows(retry.shadow.spawn_task_name));
   assert.match(outcome().shadow.reason, /another attempt/);
   const unavailable = { ...env, DEV_TEAM_SHADOW_LEDGER: join(dir, 'absent', 'bad') };
   const broken = run(['handoff', 'check', file, '--format', 'compact'], unavailable);

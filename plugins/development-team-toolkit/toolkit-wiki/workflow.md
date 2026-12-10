@@ -190,7 +190,11 @@ Add a `## Shadow dispatch` section to the handoff with a `- field: value` bullet
 
 Checking the compact handoff records intended dispatch and returns a packet
 with an exact-attempt marker. Pass that complete checked packet to the typed
-Codex spawn. The normal host outcome command first writes its usual receipt.
+Codex spawn and use the returned `shadow.spawn_task_name` as the spawn
+`task_name`. The name binds the checked packet digest and attempt to the
+native call even when Codex encrypts the message in its rollout. The ledger
+does not attest to the encrypted message body. The normal host outcome
+command first writes its usual receipt.
 With the opt-in active it then joins the marked spawn, native start and stop,
 and child turn to that receipt. The outcome reads the original timestamp
 string from disk before writing the shadow ledger. Model, reasoning effort
