@@ -3,6 +3,12 @@
 Releases are tagged `vX.Y.Z`. `node scripts/release.mjs <version>` adds the next entry from the commits since the
 last tag.
 
+## 0.20.0 - 2026-12-10
+
+- feat: capture optional specialist evidence in a local shadow ledger
+- feat: capture Codex handoff outcomes from source receipts
+- fix: bind Codex ledger attempts to visible native task names
+
 ## 0.19.1 - 2026-12-10
 
 - feat: pin evidence and scope in compact handoffs
