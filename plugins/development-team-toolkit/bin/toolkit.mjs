@@ -607,6 +607,10 @@ async function main([command, ...args]) {
     if (action === 'evidence' && (args.length === 4 || (args.length === 6 && flag === '--copy' && destination))) {
       return handoffEvidence(first, second, third, destination);
     }
+    if (action === 'shadow' && ((first === 'report' && args.length === 3) ||
+        (['dispatch', 'reply', 'acceptance'].includes(first) && args.length === 4))) {
+      return (await import('./specialist-evidence.mjs')).shadowEvidence(first, resolve(second), third && resolve(third));
+    }
     throw new Error('Usage: handoff check <handoff.md> [--format compact] | handoff evidence <commit> <path> <sha256> [--copy <file>]');
   }
   if (command === 'doctor' && !args.length) return doctor();

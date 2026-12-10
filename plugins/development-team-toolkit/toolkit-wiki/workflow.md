@@ -174,3 +174,29 @@ Change a tier only on evidence from the project's own work. Evaluate the current
 `models eval <eval.json>` runs the Developer part of this: it replays each frozen task per contender in a throwaway worktree, runs the must-pass checks, and reports pass counts per role. Score review and judged roles from their outputs as described above.
 
 The challenger wins only when it passes every hard gate the champion passes and is better on the role's scores, or equal at clearly lower cost or time. Record the scores, cost and decision as project evidence. After owner approval, update the project `models` settings and rerun `sync-codex` or `sync-claude`; use `models retarget <runtime> <from> <to>` for hand-written project profiles. If a mapped model is unavailable, pause that assignment and surface it. If a required mapped model is unavailable, pause that assignment and surface the unavailable mapping.
+
+## Codex specialist evidence shadow run
+
+Use the normal checked compact handoff and configured role. In an approved local
+shadow run, optionally copy allowlisted metadata from existing receipts to a
+private SQLite ledger. Keep raw replies, prompts and transcript paths outside
+the ledger. Capture is independent of dispatch and acceptance.
+
+- Before dispatch, run `handoff shadow dispatch <local.sqlite> <receipt.json>`.
+  Supply stable `task_id`, unique `attempt_id`, `candidate_sha256`,
+  `handoff_sha256`, `parent_thread_id`, the project's existing taxonomy
+  `capability` and `action_tags`, `task_type`, separate `complexity`, and the
+  exact intended `role`, `model` and `effort`.
+- After the ordinary reply, run `handoff shadow reply <local.sqlite> <receipt.json>`.
+  Reuse task, attempt, candidate, and parent IDs. Supply native
+  `specialist_thread_id` and `specialist_turn_id`, role, and evidence source
+  (`live` or `replay`). Supply observed model, effort, and `specialist_verdict`
+  when available.
+- After the ordinary outcome, run `handoff shadow acceptance <local.sqlite> <receipt.json>`.
+  Reuse those exact IDs and evidence source. Supply the original `outcome_id`
+  and the independent `host_verdict` (`accepted`, `accepted-with-host-verification`,
+  `rework`, `rejected`, or `hold`). Supply `sendbacks` and `wait_seconds`
+  only when observed. A reattempt uses a new attempt ID under the same task.
+- Use `handoff shadow report <local.sqlite>` to inspect the local ledger.
+  Missing observations are null. Repeating identical receipts is safe.
+  Treat `capture: unavailable` as a capture result and continue ordinary work.
