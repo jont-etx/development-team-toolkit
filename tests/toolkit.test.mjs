@@ -77,6 +77,29 @@ No release approval.
   const rejected = spawnSync(process.execPath, [cli, 'handoff', 'check', 'handoff.md', '--format', 'compact'], { cwd: root, encoding: 'utf8' });
   assert.equal(rejected.status, 1);
   assert.equal(JSON.parse(rejected.stdout).packet, undefined);
+
+  const pin = `- Concept | commit ${revision} | path assets/concept.png | SHA-256 ${'a'.repeat(64)} | open copies/concept.png`;
+  const review = source.replace('## Owned files\n- src/app.js', `## Write scope\nNo writes\n\n## Pinned assets\n${pin}`);
+  await writeFile(join(root, 'handoff.md'), review);
+  const readOnly = run(root, ['handoff', 'check', 'handoff.md', '--format', 'compact']);
+  assert.match(readOnly.packet, /## Write scope\nNo writes/);
+  assert.ok(readOnly.packet.includes(pin));
+  await writeFile(join(root, 'compact.md'), readOnly.packet);
+  assert.equal(run(root, ['handoff', 'check', 'compact.md']).ok, true);
+
+  const writer = review.replace('No writes', '- wiki/design-note.md');
+  await writeFile(join(root, 'handoff.md'), writer);
+  assert.match(run(root, ['handoff', 'check', 'handoff.md', '--format', 'compact']).packet, /- wiki\/design-note\.md/);
+  for (const invalid of [
+    review.replace('a'.repeat(64), 'bad-digest'),
+    review.replace('No writes', 'No writes\n- wiki/design-note.md'),
+    review.replace('No writes', '- ../other.md'),
+  ]) {
+    await writeFile(join(root, 'handoff.md'), invalid);
+    const result = spawnSync(process.execPath, [cli, 'handoff', 'check', 'handoff.md', '--format', 'compact'], { cwd: root, encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.equal(JSON.parse(result.stdout).packet, undefined);
+  }
 });
 
 test('pinned evidence copies committed bytes and refuses bad pins and overwrite', async (t) => {
@@ -258,7 +281,10 @@ test('handoff check names missing sections, unknown commits and paths outside th
   assert.equal(bad.status, 1);
   assert.deepEqual(JSON.parse(bad.stdout).problems, ['Base revision abcdef1 is not a commit in this repository.', 'Owned file "../outside" must be a repo-relative path.']);
   const empty = spawnSync(process.execPath, [cli, 'handoff', 'check', fileURLToPath(new URL('toolkit-wiki/handoff-template.md', plugin))], { cwd: root, encoding: 'utf8' });
-  assert.equal(JSON.parse(empty.stdout).problems.length, 5);
+  assert.deepEqual(JSON.parse(empty.stdout).problems, [
+    'Fill the "decision" section.', 'Fill the "base revision" section.',
+    'Fill the "acceptance checks" section.', 'Fill the "next owner" section.',
+  ]);
   // Typed next owners: a role id, its toolkit- profile name, or the owner; anything else is refused.
   const owner = (next, gates = '') => `# Handoff\n\n## Decision\nD-2\n\n## Base revision\n${base}\n\n## Owned files\n- src/a.js\n\n## Acceptance checks\n- npm test\n\n## Next owner\n${next}\n${gates}`;
   const checkOwner = async (next, gates) => {

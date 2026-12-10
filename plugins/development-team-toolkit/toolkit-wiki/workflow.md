@@ -8,7 +8,9 @@ Create a handoff from the [handoff template](handoff-template.md) with a stable 
 
 For routine specialist work, the dispatching agent runs `handoff check <file> --format compact` and sends the returned `packet`. Keep the full handoff as the project record and make its link reachable from the recipient's working context. Use the checked full handoff when the owner or project requires it, when the specialist needs the full evidence to act, or when the recipient cannot access the full record through the link. To send the full handoff, run `handoff check <file>` and pass the original after it passes.
 
-In either format, include the exact inputs the specialist needs in the acceptance checks. For pinned evidence, include the commit, repository-relative path, expected SHA-256 and how to reach the evidence or verified copy. The recipient checks the digest before relying on the evidence and reports any mismatch or missing access.
+Set **Write scope** to `No writes` for reviews. For an assigned writer, list only exact claimed files. A checked packet records the assignment. Project claims, role guards and approvals govern access.
+
+Put each required evidence asset in **Pinned assets**, with the full commit, repository-relative path, expected SHA-256 and a reachable file or verified copy. Use `None` when the task requires no pinned assets. The compact packet retains these pins and write scope. The recipient checks the digests before relying on the evidence and reports mismatches or missing access. Put any image region and profile version checks in Acceptance checks.
 
 When a reviewer cannot open Git objects, the hub can run `handoff evidence <commit> <repo-relative-path> <sha256> --copy <new-file>` from the evidence repository using the expected digest from the approved record. The command matches the committed bytes to that digest before creating a copy. Include the returned commit, path and SHA-256 with the packet. The reviewer can hash the copy with a read-only tool such as `Get-FileHash` or `sha256sum`. The hub verifies Git provenance and the reviewer verifies the delivered bytes. Keep the copy in the project's scoped evidence directory.
 

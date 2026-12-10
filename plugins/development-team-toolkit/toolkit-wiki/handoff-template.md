@@ -12,10 +12,17 @@ Sections marked required must be filled; the check names any that are missing.
 
 <!-- required: the commit the next owner starts from (7 to 40 hex characters) -->
 
-## Owned files
+## Write scope
 
-<!-- required: one repo-relative path per bullet; the next owner edits only these -->
-- 
+<!-- required: use No writes for a review. For an assigned writer, replace it with one exact claimed repo-relative file per bullet. -->
+No writes
+
+## Pinned assets
+
+<!-- required: use None if no evidence assets are needed. Otherwise replace it with one line per asset:
+- <asset or repository label> | commit <full Git commit> | path <repository-relative path> | SHA-256 <digest> | open <reachable file or verified copy>
+If the evidence comes from another repository, identify it in the asset label. -->
+None
 
 ## Acceptance checks
 

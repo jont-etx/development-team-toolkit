@@ -495,8 +495,29 @@ async function handoffCheck(file, config, compact = false) {
   }
   const bullets = (body) => (body ?? '').split('\n').map((line) => line.match(/^\s*[-*] +(.*\S)/)?.[1]).filter(Boolean);
   const problems = [];
-  for (const name of ['decision', 'base revision', 'owned files', 'acceptance checks', 'next owner']) {
-    if (!sections[name] || (['owned files', 'acceptance checks'].includes(name) && !bullets(sections[name]).length)) {
+  const scope = Object.hasOwn(sections, 'write scope') ? 'write scope' : 'owned files';
+  const scopeText = sections[scope] ?? '';
+  const noWrites = /^no writes$/i.test(scopeText) ||
+    (scope === 'owned files' && /^- no writes$/i.test(scopeText));
+  const scopePaths = noWrites ? [] : bullets(scopeText);
+  if (scope === 'write scope' && Object.hasOwn(sections, 'owned files')) {
+    problems.push('Use only one write scope section.');
+  }
+  if (!noWrites && (!scopePaths.length ||
+      (scope === 'write scope' && (scopePaths.length !== scopeText.split('\n').length ||
+        scopePaths.some((item) => /^no writes$/i.test(item)))))) {
+    problems.push('Write scope must be "No writes" alone or one repo-relative file path per bullet.');
+  }
+  const pins = sections['pinned assets'] ?? '';
+  if (scope === 'write scope' && !/^none$/i.test(pins)) {
+    const entries = bullets(pins);
+    if (!entries.length || entries.length !== pins.split('\n').length || entries.some((item) =>
+      !/^.+ \| commit [a-f0-9]{40}(?:[a-f0-9]{24})? \| path [^|]+ \| SHA-256 [a-f0-9]{64} \| open [^|]+$/i.test(item))) {
+      problems.push('Pinned assets must be "None" or use: name | commit <full SHA> | path <repo path> | SHA-256 <digest> | open <locator>.');
+    }
+  }
+  for (const name of ['decision', 'base revision', 'acceptance checks', 'next owner']) {
+    if (!sections[name] || (name === 'acceptance checks' && !bullets(sections[name]).length)) {
       problems.push(`Fill the "${name}" section.`);
     }
   }
@@ -509,15 +530,16 @@ async function handoffCheck(file, config, compact = false) {
       problems.push(`Base revision ${base} is not a commit in this repository.`);
     }
   }
-  for (const path of bullets(sections['owned files']).map((item) => item.replaceAll('`', ''))) {
-    if (isAbsolute(path) || path.split(/[\\/]/).includes('..')) problems.push(`Owned file "${path}" must be a repo-relative path.`);
+  for (const path of scopePaths.map((item) => item.replaceAll('`', ''))) {
+    const invalidExactPath = scope === 'write scope' && (!path || /[*?:]/.test(path) || /^[\\/]|[\\/]$/.test(path) || path.split(/[\\/]/).includes('.'));
+    if (invalidExactPath || isAbsolute(path) || path.split(/[\\/]/).includes('..')) problems.push(`Owned file "${path}" must be a repo-relative path.`);
   }
   const warnings = [];
   const nextOwner = sections['next owner']?.split('\n')[0].trim();
   const next = nextOwner ? resolveRole(nextOwner, config) : null;
   if (nextOwner && !next) problems.push(`Next owner ${unknownRole(nextOwner, config)}`);
   const review = reviewPolicy(config);
-  const owned = bullets(sections['owned files']).map((item) => item.replaceAll('`', '').replaceAll('\\', '/'));
+  const owned = scopePaths.map((item) => item.replaceAll('`', '').replaceAll('\\', '/'));
   const hot = review.hotPaths.map(globRegex);
   const hotFiles = review.crossFamily === 'always' ? owned : review.crossFamily === 'off' ? [] : owned.filter((path) => hot.some((re) => re.test(path)));
   if (hotFiles.length) {
