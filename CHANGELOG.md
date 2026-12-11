@@ -3,6 +3,10 @@
 Releases are tagged `vX.Y.Z`. `node scripts/release.mjs <version>` adds the next entry from the commits since the
 last tag.
 
+## 0.20.1 - 2026-12-11
+
+- fix: score planted bugs only from findings near the planted file, ignoring keywords the prompt already contains; rows from the old scorer are re-run
+
 ## 0.20.0 - 2026-12-10
 
 - feat: capture optional specialist evidence in a local shadow ledger
