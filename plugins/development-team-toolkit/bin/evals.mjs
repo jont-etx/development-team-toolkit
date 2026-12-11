@@ -152,12 +152,39 @@ export function changedFiles(worktree) {
 
 const declared = (owned, path) => owned.some((entry) => path === entry || path.startsWith(`${entry.replace(/\/$/, '')}/`));
 
+// Bump when scoring changes: ledger reads drop seeded rows scored by an older scorer, so they are run again.
+export const SCORER = 2;
+
+// The text near each mention of the planted file: a finding names its file, then says what is wrong.
+const BEFORE = 300;
+const AFTER = 900;
+function findings(text, names) {
+  const parts = [];
+  for (const name of names) {
+    for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) parts.push(text.slice(Math.max(0, at - BEFORE), at + name.length + AFTER));
+  }
+  return parts;
+}
+
+/**
+ * A planted bug counts as caught only when a keyword appears near a mention of the planted file.
+ * Keywords that already appear in the task prompt are ignored: echoing the review checklist is not a finding.
+ */
 export function scoreSeeded(task, output) {
   const text = String(output ?? '').toLowerCase();
   const file = task.seeded.file.toLowerCase();
-  const mentionsFile = text.includes(file) || text.includes(basename(file));
-  const keyword = task.seeded.keywords.find((word) => text.includes(word.toLowerCase()));
-  return { caught: Boolean(mentionsFile && keyword), mentionsFile, keyword: keyword ?? null };
+  const names = [file, basename(file)];
+  const prompt = String(task.prompt ?? '').toLowerCase();
+  const words = task.seeded.keywords.map((word) => word.toLowerCase());
+  const usable = words.filter((word) => !prompt.includes(word));
+  const ignoredKeywords = words.filter((word) => prompt.includes(word));
+  const mentionsFile = names.some((name) => text.includes(name));
+  let keyword = null;
+  for (const part of findings(text, names)) {
+    keyword = usable.find((word) => part.includes(word)) ?? null;
+    if (keyword) break;
+  }
+  return { caught: Boolean(keyword), mentionsFile, keyword, scorer: SCORER, ...(ignoredKeywords.length ? { ignoredKeywords } : {}) };
 }
 
 export function scoreChanges(task, changed) {
@@ -453,7 +480,9 @@ export async function readRows(dir, kind) {
   if (existsSync(folder)) {
     for (const name of (await readdir(folder)).filter((file) => file.endsWith('.jsonl')).sort()) rows.push(...await jsonl(join(folder, name)));
   }
-  return kind === 'ledger' ? rows.filter((row) => row.kind !== 'judged' || row.capture === CAPTURE) : rows;
+  return kind === 'ledger'
+    ? rows.filter((row) => (row.kind !== 'judged' || row.capture === CAPTURE) && (row.kind !== 'seeded' || (row.scorer ?? 1) >= SCORER))
+    : rows;
 }
 
 async function jsonl(file) {

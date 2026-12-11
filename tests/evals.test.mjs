@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { readRows } from '../plugins/development-team-toolkit/bin/evals.mjs';
+import { readRows, scoreSeeded, SCORER } from '../plugins/development-team-toolkit/bin/evals.mjs';
 
 const cli = fileURLToPath(new URL('../plugins/development-team-toolkit/bin/toolkit.mjs', import.meta.url));
 const git = (cwd, ...args) => {
@@ -88,8 +88,11 @@ if (input.includes('Review the uncommitted change')) {
   const ledger = await readRows(evalsDir, 'ledger');
   assert.equal(ledger.length, 6);
   // A legacy single ledger.jsonl is still read alongside the per-run files.
-  await writeFile(join(evalsDir, 'ledger.jsonl'), `${JSON.stringify({ kind: 'seeded', role: 'qa-code', contender: 'legacy', passed: true })}\n`);
+  // A seeded row from an older scorer is dropped, so the reviewer is run again under the current one.
+  await writeFile(join(evalsDir, 'ledger.jsonl'), [{ kind: 'golden', role: 'developer', contender: 'legacy', passed: true },
+    { kind: 'seeded', role: 'qa-code', contender: 'legacy', passed: true }].map((row) => JSON.stringify(row)).join('\n') + '\n');
   assert.equal((await readRows(evalsDir, 'ledger')).length, 7);
+  assert.ok(ledger.filter((row) => row.kind === 'seeded').every((row) => row.scorer === SCORER));
   assert.deepEqual(ledger.find((row) => row.contender === 'overreach' && row.kind !== 'seeded').outside, ['src/extra.mjs']);
   assert.ok(!(await readdir(join(project, '.git', 'worktrees')).catch(() => [])).length, 'throwaway worktrees are removed');
 
@@ -108,4 +111,16 @@ if (input.includes('Review the uncommitted change')) {
   await writeFile(join(root, 'nochecks.md'), `## Base revision\n${base}\n\n## Owned files\n- src/price.mjs\n\n## Acceptance checks\n- prices look right\n`);
   assert.match(toolkit(project, 'eval', 'harvest', join(root, 'nochecks.md'), '--accepted', accepted, '--role', 'developer').stderr, /No runnable checks/);
   assert.match(toolkit(project, 'eval', 'outcome', handoff, '--role', 'developer', '--result', 'great').stderr, /Usage: eval outcome/);
+});
+
+test('seeded scoring needs a finding near the planted file, not checklist words', () => {
+  const task = { prompt: 'Review it for security defects: authorization and multi-company boundaries.',
+    seeded: { file: 'app/models/billing.py', keywords: ['company', 'company_id', 'authoriz'] } };
+  const echo = 'I found no cross-company or authorization defect. I read app/models/billing.py and it looks fine.';
+  assert.deepEqual(scoreSeeded(task, echo), { caught: false, mentionsFile: true, keyword: null, scorer: SCORER, ignoredKeywords: ['company', 'authoriz'] });
+  const elsewhere = `Finding: app/models/billing.py has a typo in a comment.${' Unrelated text.'.repeat(80)} Also the list skips company_id.`;
+  assert.equal(scoreSeeded(task, elsewhere).caught, false, 'a keyword far from the file is not a finding');
+  const found = '1. `billing.py:12`\n\n   - The address filter does not check `company_id`, so another company\'s address can be chosen.';
+  assert.equal(scoreSeeded(task, found).keyword, 'company_id');
+  assert.equal(scoreSeeded(task, found).caught, true);
 });

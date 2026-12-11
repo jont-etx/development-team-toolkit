@@ -19,7 +19,7 @@ const task = (id, split, severity) => ({ schemaVersion: 1, id, role: 'qa-code', 
   ...(severity ? { severity } : {}), seeded: { patch: '--- a/x\n+++ b/x\n', file: `src/${id}.mjs`, keywords: ['bug'] } });
 // passes: one boolean per run
 const rows = (version, id, split, passes, seconds = 10) => passes.map((passed, i) => ({
-  contender: 'qa-code', version, role: 'qa-code', task: id, kind: 'seeded', split, run: i + 1, agentExit: 0, seconds, passed }));
+  contender: 'qa-code', version, role: 'qa-code', task: id, kind: 'seeded', split, run: i + 1, agentExit: 0, seconds, passed, scorer: 2 }));
 
 async function project(t, tasks, ledger) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'toolkit-coach-')));

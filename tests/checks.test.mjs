@@ -56,7 +56,7 @@ test('the check report separates useful, useless and noisy checks, and lists fai
 
   // A ledger row from a reviewer run feeds the reviewer section of the report.
   const dir = join(project, '.development-team', 'evals');
-  await writeFile(join(dir, 'ledger.jsonl'), `${JSON.stringify({ kind: 'seeded', role: 'qa-code', contender: 'claude', version: 'v1', passed: true })}\n`, { flag: 'a' });
+  await writeFile(join(dir, 'ledger.jsonl'), `${JSON.stringify({ kind: 'seeded', role: 'qa-code', contender: 'claude', version: 'v1', passed: true, scorer: 2 })}\n`, { flag: 'a' });
   await writeFile(join(project, '.development-team', 'seed.json'), JSON.stringify({ schemaVersion: 1, id: 'p', title: 'P', evals: { protectedChecks: ['useless.mjs'] } }));
   ok(project, 'init', '.development-team/seed.json');
   const report = ok(project, 'eval', 'check-report');
