@@ -63,16 +63,22 @@ Reviewers (QA Code, QA UX, Security Reviewer, Release Reviewer) are read-only. T
 
 Work on the project's hot paths gets QA Code or Security review from the other model family: Codex-built work is reviewed in Claude Code and the reverse. Projects list hot paths under `review.hotPaths` (globs), or set `review.crossFamily` to `always` or `off`; the default applies it to hot paths only. Each handoff names `built:` and `reviewed:` runtimes in its Runtime section, and `handoff check` refuses a hot-path handoff without a cross-family reviewer. Hot-path work starts with Test Engineer tests written from the acceptance checks; the Developer does not weaken or delete them without QA Code sign-off. Every release candidate gets a Release Reviewer go before the owner approves the push or deploy. `handoff check` enforces both through the handoff's Gates section: hot-path work needs `tests first: <evidence>` (unless the handoff goes to the Test Engineer), and a handoff marked `release: yes` needs `release reviewer: go <evidence>`.
 
-## When a runtime is unavailable
+## Continuity across runtimes
 
-Claude Code or Codex may run out of usage, hit a limit mid-task or be unavailable. That must not stop the work: the available runtime takes over the same task, claim and handoff.
+Claude Code and Codex can both contribute to a project. The project identifies the current responsible participant for each task; neither runtime owns all work by default. Keep the project's existing plan and decision record authoritative. A handoff is a record of an assignment, not an approval, claim transfer, lease or lock.
 
-1. Confirm the stopped agent has stopped, then make its work safe: keep verified commits, save uncommitted or unverified edits as a WIP commit on a side branch or a patch file, roll the worktree back to the last verified commit, release or cancel its Coordinator requests by request ID (both runtimes share the credential store), and restore any shared fixture it touched.
-2. Continue with the same role in the available runtime, inside that role's access. Nobody widens scope to cover the gap.
-3. If the required cross-family review cannot run, a same-family review in a fresh context is allowed. Mark the handoff `cross-family review pending: <runtime> unavailable`; `handoff check` accepts it with a warning. Before release, run the cross-family review or have the owner accept the degraded one.
-4. Report which runtime stopped, what was preserved or rolled back, and which gates are degraded.
+Before handing work to another runtime:
 
-When both runtimes are at their usage reserve, pause at a safe checkpoint instead.
+1. Check the exact deliverable, current owner, candidate and open request against the project plan and decision record. Link work already underway or complete. Record the owner's exact decision and scope when a new decision changes an earlier one.
+2. Give the recipient the checked handoff, including the candidate revision, accessible pinned evidence, remaining checks and next action. The recipient confirms access and checks the pins. Record any mismatch or missing access before relying on an asset.
+3. Identify active worktrees, uncommitted changes, claims, holds and running jobs. Preserve them. Coordinate with their holders through the project's supported procedures before changing shared state. A timestamp, an idle process snapshot or an expired claim alone is not authority to take over.
+4. Record acknowledgment and the safe resume point in the project record. Acknowledgment alone does not transfer a claim, release a hold, approve a change or prove that a previous writer stopped. A cooperative status record does not fence other writers.
+
+When a runtime is unavailable, continue independent work within existing permissions. For work requiring its claim, worktree, resource or credentials, use the project's supported recovery or handoff procedure and required authority. Do not cancel another participant's requests, reset their worktree, modify their fixture or assume their claim can be reused merely because the runtime stopped. If preservation or authority cannot be verified, leave that step blocked and report the exact dependency.
+
+If required cross-family review is unavailable, a fresh same-family review can provide interim evidence when project policy permits. Mark the handoff `cross-family review pending: <runtime> unavailable`, label the missing independence, and retain the original release requirement until the other family reviews the exact candidate or the owner accepts the documented exception. Record what remains unverified; do not represent a handoff or local check as a release.
+
+When both runtimes reach their usage reserve, pause at a safe checkpoint.
 
 ## Parallel workers
 
